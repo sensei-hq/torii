@@ -399,7 +399,8 @@ pub(crate) fn build_trace(
         // it, leaving the trace looking complete while the explanation is gone.
         routing: resp.routing.clone(),
         created_at: recorded_at,
-        location: None,
+        // gh#37: where the call was served — the successful attempt's recorded location.
+        location: torii_core::metering::served_location(&resp.attempts),
     };
     StoredTrace {
         id: Uuid::new_v4(),
@@ -567,14 +568,7 @@ pub async fn post_chat(
                 tracing::warn!("chat: persist execution_trace failed (best-effort): {}", e);
             }
             // C6: one implicit quality-signal batch per call, keyed to the ledger row.
-            let exec_loc = if call.adapter.contains("embedded")
-                || call.adapter.contains("ollama")
-                || call.adapter.contains("llama")
-            {
-                "local"
-            } else {
-                "cloud"
-            };
+            let exec_loc = torii_core::metering::served_plane(&stored_trace.trace.attempts);
             crate::quality::record_call_signals(
                 &state.pool,
                 tenant,
@@ -796,14 +790,8 @@ pub async fn post_chat_stream(
                             );
                         }
                         // C6: one implicit quality-signal batch per call, keyed to the ledger row.
-                        let exec_loc = if call.adapter.contains("embedded")
-                            || call.adapter.contains("ollama")
-                            || call.adapter.contains("llama")
-                        {
-                            "local"
-                        } else {
-                            "cloud"
-                        };
+                        let exec_loc =
+                            torii_core::metering::served_plane(&stored_trace.trace.attempts);
                         crate::quality::record_call_signals(
                             &state.pool,
                             tenant,

@@ -364,7 +364,7 @@ pub async fn ask(
         None,
     )
     .await;
-    let plane = execution_location(resp.attempts.last().map(|a| a.adapter.as_str()));
+    let plane = torii_core::metering::served_plane(&resp.attempts);
     match insert_message(
         &state.pool,
         tenant,
@@ -453,14 +453,6 @@ pub async fn ask(
         )),
     )
         .into_response()
-}
-
-/// The winning adapter's execution plane label ('local' for the embedded engine, else 'cloud').
-fn execution_location(adapter: Option<&str>) -> &'static str {
-    match adapter {
-        Some(a) if a.contains("embedded") || a.contains("ollama") || a.contains("llama") => "local",
-        _ => "cloud",
-    }
 }
 
 fn build_response(

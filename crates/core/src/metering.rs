@@ -110,22 +110,16 @@ impl GatewayStore for PgGatewayStore {
         let duration_ms = call.duration_ms as i64;
         let fallback_sequence = call.fallback_sequence as i16;
 
-        // C3: execution location (local engine vs cloud provider) for the
-        // local-vs-cloud savings rollup (O2). Derived from the winning adapter.
-        let execution_location = if call.adapter.contains("embedded")
-            || call.adapter.contains("ollama")
-            || call.adapter.contains("llama")
-        {
-            "local"
-        } else {
-            "cloud"
-        };
-
         // Budget attribution (§D LN-3c-2b): `subject_id` ($16) is the resolved cap-bearing unit →
         // `org_unit_id` directly. §D LN-4b dropped the vestigial session_id/project_id (→ conversation_id,
         // nullable, not written until the content.conversations writer lands in P7). cost_actual ($10) is
         // the crate's InferenceCall.cost_usd (renamed cost_usd→cost_actual on the ledger); cost_estimated
-        // ($18) is the gateway pre-call estimate.
+        // ($17) is the gateway pre-call estimate.
+        //
+        // C3 / gh#37: `execution_location` (local engine vs cloud provider, for the O2 savings
+        // rollup) is the catalog's classification of the router that served the call — the
+        // `plane` LATERAL, `router_type = 'local'` — never a guess from the adapter's name. An
+        // adapter the catalog does not list is recorded as cloud.
         //
         // §D LN-3b: FK-normalize the routing identity at write. The `ep` LATERAL resolves the winning
         // catalog endpoint from (adapter=$5 → routers.name, api_model_id=$7 → model_endpoints.router_model_id)
@@ -149,7 +143,7 @@ impl GatewayStore for PgGatewayStore {
                 ep.id, ep.model_id, ep.router_id,
                 $8, $9, $10, $11,
                 $12::metering.call_status, $13, $14, $15,
-                $16, $17::core.execution_location, $18, $19
+                $16, COALESCE(plane.location, 'cloud')::core.execution_location, $17, $18
             FROM (SELECT 1) one
             LEFT JOIN LATERAL (
                 SELECT me.id, me.model_id, me.router_id
@@ -159,6 +153,11 @@ impl GatewayStore for PgGatewayStore {
                 ORDER BY me.is_default DESC, me.priority ASC
                 LIMIT 1
             ) ep ON true
+            LEFT JOIN LATERAL (
+                SELECT CASE WHEN r.router_type = 'local' THEN 'local' ELSE 'cloud' END AS location
+                FROM catalog.routers r
+                WHERE r.name = $5
+            ) plane ON true
             "#,
         )
         .bind(self.tenant_id)
@@ -177,7 +176,6 @@ impl GatewayStore for PgGatewayStore {
         .bind(fallback_sequence)
         .bind(call.recorded_at)
         .bind(call.subject_id)
-        .bind(execution_location)
         .bind(call.cost_estimated)
         .bind(call.run_id)
         .execute(&self.pool)
@@ -374,4 +372,79 @@ fn row_to_stored_trace(row: &sqlx::postgres::PgRow) -> Result<StoredTrace, Gatew
         trace,
         created_at: row.try_get("recorded_at").map_err(db_err)?,
     })
+}
+
+/// The attempt that served the call, as the engine recorded where it ran.
+pub fn served_location(
+    attempts: &[gateway::types::trace::Attempt],
+) -> Option<gateway::types::trace::ExecutionLocation> {
+    attempts
+        .iter()
+        .rev()
+        .find(|a| a.status == gateway::types::trace::AttemptStatus::Success)
+        .and_then(|a| a.location.clone())
+}
+
+/// `'local'` or `'cloud'` — the `core.execution_location` label for a call's attempts.
+pub fn served_plane(attempts: &[gateway::types::trace::Attempt]) -> &'static str {
+    // No success, or no recorded location: cloud — a local saving is never claimed on a guess.
+    match served_location(attempts).map(|l| l.plane) {
+        Some(gateway::types::config::Plane::Local) => "local",
+        _ => "cloud",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway::types::config::Plane;
+    use gateway::types::trace::{Attempt, AttemptStatus, ExecutionLocation};
+
+    fn attempt(adapter: &str, status: AttemptStatus, plane: Option<Plane>) -> Attempt {
+        Attempt {
+            sequence: 1,
+            adapter: adapter.into(),
+            model: "m".into(),
+            api_model_id: "m".into(),
+            status,
+            duration_ms: 1,
+            tokens: None,
+            cost: None,
+            error: None,
+            fallback_triggered: false,
+            location: plane.map(|plane| ExecutionLocation {
+                plane,
+                region: None,
+            }),
+        }
+    }
+
+    /// gh#37: where a call was served is what the engine recorded on the attempt that
+    /// succeeded — not the last attempt, and never the adapter's name.
+    #[test]
+    fn the_served_plane_is_the_successful_attempts_recorded_location() {
+        let fell_back = [
+            attempt("ollama", AttemptStatus::Failed, Some(Plane::Local)),
+            attempt("anthropic", AttemptStatus::Success, Some(Plane::Cloud)),
+        ];
+        assert_eq!(served_plane(&fell_back), "cloud");
+        let local = [attempt(
+            "workstation",
+            AttemptStatus::Success,
+            Some(Plane::Local),
+        )];
+        assert_eq!(served_plane(&local), "local");
+    }
+
+    /// Nothing succeeded, or the engine recorded no location: cloud, the ledger's default —
+    /// a local saving is never claimed on a guess.
+    #[test]
+    fn an_unrecorded_or_failed_call_is_never_counted_as_local() {
+        assert_eq!(served_plane(&[]), "cloud");
+        let named_like_local = [attempt("embedded-llama", AttemptStatus::Success, None)];
+        assert_eq!(served_plane(&named_like_local), "cloud");
+        let failed = [attempt("ollama", AttemptStatus::Failed, Some(Plane::Local))];
+        assert_eq!(served_plane(&failed), "cloud");
+        assert!(served_location(&failed).is_none());
+    }
 }

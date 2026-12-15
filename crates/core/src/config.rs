@@ -21,7 +21,7 @@ use anyhow::Context;
 use gateway::types::capability::Capability;
 use gateway::types::config::{
     ChainEntry, FallbackChainConfig, FallbackTrigger, GatewayConfig, ModelConfig, ModelPricing,
-    RouterConfig,
+    Plane, RouterConfig,
 };
 use sqlx::Row;
 
@@ -119,6 +119,8 @@ pub(crate) struct ChainModelRow {
     /// `router_model_id` from the matching `model_endpoints` row (if any).
     pub router_model_id: Option<String>,
     pub sequence_order: i32,
+    /// `catalog.routers.router_type = 'local'` for this member's router.
+    pub router_is_local: bool,
 }
 
 // ─── Pure builder functions ───────────────────────────────────────────────────
@@ -230,7 +232,12 @@ pub(crate) fn build_chains(
                 router: Some(cm.router_name.clone()),
                 api_model_id: cm.router_model_id.clone(),
                 priority: cm.sequence_order.clamp(0, u8::MAX as i32) as u8,
-                plane: Default::default(),
+                // gh#37: the step runs where its router runs, as the catalog classifies it.
+                plane: if cm.router_is_local {
+                    Plane::Local
+                } else {
+                    Plane::Cloud
+                },
             })
             .collect();
         if entries.is_empty() {
@@ -378,7 +385,8 @@ pub async fn load_gateway_config(pool: &sqlx::PgPool) -> anyhow::Result<GatewayC
                 r.name          AS router_name,
                 m.full_name     AS model_full_name,
                 me.router_model_id,
-                fcm.sequence_order
+                fcm.sequence_order,
+                (r.router_type = 'local') AS router_is_local
          FROM catalog.chain_models fcm
          JOIN catalog.chains fc
               ON fc.tenant_id = fcm.tenant_id AND fc.id = fcm.fallback_chain_id
@@ -412,6 +420,7 @@ pub async fn load_gateway_config(pool: &sqlx::PgPool) -> anyhow::Result<GatewayC
             model_full_name: row.get("model_full_name"),
             router_model_id: row.get("router_model_id"),
             sequence_order: row.get("sequence_order"),
+            router_is_local: row.get("router_is_local"),
         })
         .collect();
 
@@ -624,6 +633,7 @@ mod tests {
                 model_full_name: "gpt-4o".to_string(),
                 router_model_id: Some("gpt-4o".to_string()),
                 sequence_order: 2,
+                router_is_local: false,
             },
             ChainModelRow {
                 chain_name: "chat".to_string(),
@@ -631,6 +641,7 @@ mod tests {
                 model_full_name: "claude-sonnet-4-5".to_string(),
                 router_model_id: Some("claude-sonnet-4-5-20251022".to_string()),
                 sequence_order: 1,
+                router_is_local: false,
             },
         ]
     }
@@ -653,6 +664,29 @@ mod tests {
         assert_eq!(c.models[1].model, "gpt-4o");
         assert_eq!(c.models[1].priority, 2);
         assert_eq!(c.fallback_triggers, default_triggers());
+    }
+
+    /// gh#37: a chain step runs where its ROUTER runs. The catalog says which routers are
+    /// local (`router_type = 'local'`); a router's name says nothing.
+    #[test]
+    fn a_chain_step_takes_its_plane_from_the_routers_catalog_type() {
+        let mut members = sample_chain_models();
+        // A cloud provider whose name happens to contain "llama", and an on-device router
+        // whose name gives nothing away.
+        members[0].router_name = "together-llama".to_string();
+        members[1].router_name = "workstation".to_string();
+        members[1].router_is_local = true;
+        let chains = build_chains(&[chat_chain_row()], &members);
+        let by_router = |name: &str| {
+            chains["chat"]
+                .models
+                .iter()
+                .find(|e| e.router.as_deref() == Some(name))
+                .unwrap()
+                .plane
+        };
+        assert_eq!(by_router("together-llama"), Plane::Cloud);
+        assert_eq!(by_router("workstation"), Plane::Local);
     }
 
     #[test]
@@ -689,6 +723,7 @@ mod tests {
             model_full_name: "gpt-4o-mini".to_string(),
             router_model_id: None,
             sequence_order: 1,
+            router_is_local: false,
         }];
         let mut all_members = sample_chain_models();
         all_members.extend(fast_members);

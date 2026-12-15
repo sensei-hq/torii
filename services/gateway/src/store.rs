@@ -171,4 +171,64 @@ mod tests {
             .await
             .unwrap();
     }
+
+    /// gh#37: the ledger's plane is the catalog's fact about the router that served the call
+    /// (`catalog.routers.router_type = 'local'`), not a guess from the adapter's name. An
+    /// adapter the catalog does not know is recorded as cloud.
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn the_ledger_plane_comes_from_the_routers_catalog_type() {
+        let pool = pool().await;
+        let t = Uuid::new_v4();
+        sqlx::query(
+            "insert into core.tenants (id,name,slug,modified_by) values ($1,'plane',$2,'test')",
+        )
+        .bind(t)
+        .bind(format!("plane-{t}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let store = PgGatewayStore {
+            pool: pool.clone(),
+            tenant_id: t,
+        };
+        // A local-type router whose name gives nothing away, and a cloud one named like a
+        // local engine. Catalog rows are global, so both are removed again below.
+        let (local, cloud) = (format!("workstation-{t}"), format!("hosted-llama-{t}"));
+        for (name, kind) in [(&local, "local"), (&cloud, "direct")] {
+            sqlx::query(
+                "insert into catalog.routers (name, router_type) values ($1, $2::catalog.router_type)",
+            )
+            .bind(name)
+            .bind(kind)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let unknown = format!("ollama-unlisted-{t}");
+        for (adapter, want) in [(&local, "local"), (&cloud, "cloud"), (&unknown, "cloud")] {
+            let c = call(adapter, "m", None);
+            store.insert_inference_call(&c).await.expect("insert");
+            let (plane,): (String,) = sqlx::query_as(
+                "select execution_location::text from metering.inference_calls \
+                 where tenant_id = $1 and id = $2",
+            )
+            .bind(t)
+            .bind(c.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(plane, want, "adapter {adapter}");
+        }
+        sqlx::query("delete from core.tenants where id=$1")
+            .bind(t)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from catalog.routers where name = any($1)")
+            .bind(vec![local, cloud])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }

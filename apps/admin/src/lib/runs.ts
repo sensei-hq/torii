@@ -9,8 +9,9 @@ export type RunTone = 'accent' | 'success' | 'warning' | 'danger' | 'mute'
 
 /**
  * Lifecycle tone for `runs.run_status`. Only `failed` is an alarm: `paused` is a timer,
- * `pending` is a run queued for its first drive, and `cancelled` and `rejected` are decisions
- * someone made, not errors. A null status (no schedule row) is
+ * `pending` is a run queued for its first drive, and `cancelled` is a decision someone made,
+ * not an error. `rejected` is the engine refusing to resume a run whose fence version changed:
+ * worth a look, but the run did not break. A null status (no schedule row) is
  * mute — a charge is legible before the driver writes the schedule, so absence is not failure.
  */
 export function statusTone(status: string | null): RunTone {
@@ -20,12 +21,12 @@ export function statusTone(status: string | null): RunTone {
 		case 'waking':
 			return 'accent'
 		case 'paused':
+		case 'rejected':
 			return 'warning'
 		case 'failed':
 			return 'danger'
 		case 'pending':
 		case 'cancelled':
-		case 'rejected':
 			return 'mute'
 		default:
 			return 'mute'

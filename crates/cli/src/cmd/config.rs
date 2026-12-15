@@ -26,16 +26,16 @@ pub enum PushDecision {
 /// The pure decision: is this push safe to apply? `confirmed` is true when the
 /// operator passed `--yes` or answered the prompt.
 ///
-/// `paused_runs` gates the push INDEPENDENTLY of what the diff removes, and that is the
-/// substantive rule here. A run's fence is `{base}#cfg{generation}`; a push ADVANCES the
-/// generation; `Executor::start_inner` refuses a journal whose recorded `RunStarted.version`
-/// differs, and `Scheduler::record` writes that refusal as terminal `Failed`. So ANY
-/// successful push terminally kills every already-journaled paused run — a pure ADDITION
-/// as surely as a removal, with the in-flight work unrecoverable through the product. The
-/// entity-removal count is simply the wrong measure of a push's destructiveness on its own.
+/// `paused_runs` gates the push INDEPENDENTLY of what the diff removes. A run's fence is
+/// `{base}#cfg{generation}` and a push ADVANCES the generation. Since gateway v0.16.0
+/// (AG-8 #163) a paused run woken across a moved generation is re-pinned: it resumes under
+/// the NEW config, with a `RunRePinned` event in its journal. So ANY successful push — a
+/// pure ADDITION as surely as a removal — changes the agents, tools and skills every paused
+/// run finishes with. That is the operator's call to make, which is why it is disclosed and
+/// needs consent; the entity-removal count alone is the wrong measure of a push's reach.
 ///
-/// (The fence behaviour itself is CORRECT — it is what prevents a silent wrong-config
-/// resume — so the fix is disclosure and consent, not a weaker fence.)
+/// (A changed fence BASE, `TORII_FENCE_VERSION`, is not a generation move: such a wake is
+/// still refused and the run recorded `rejected`.)
 pub fn plan_push(
     current: &RegistryConfig,
     incoming: &RegistryConfig,
@@ -106,8 +106,8 @@ pub fn describe_diff(
     if paused_runs > 0 {
         s.push_str(&format!(
             "\nWARNING: {paused_runs} run(s) are currently paused. This push advances the config \
-             generation, so each will terminally FAIL on its next wake (version fence mismatch) \
-             and cannot be resumed.\n"
+             generation, so each will resume under the NEW config on its next wake (steps \
+             already done are kept; the switch is recorded in the run's journal).\n"
         ));
     }
     s
@@ -371,7 +371,7 @@ async fn push_config(
     let (current, current_v) = src.load_versioned().await?;
     let current_v = current_v.unwrap_or(0);
 
-    // 2b. Count the in-flight work this push would terminally kill. Read BEFORE the
+    // 2b. Count the in-flight work this push would move onto the new config. Read BEFORE the
     // decision because a non-zero count must be able to force confirmation on its own,
     // independent of what the diff removes (see `plan_push`). Read unconditionally, i.e.
     // one small query is also paid on the no-op path — cheaper than splitting the pure
@@ -379,8 +379,8 @@ async fn push_config(
     // `torii run list-paused` runs.
     //
     // Inherently a snapshot: a run can pause between this read and the write. It is a
-    // disclosure of impact, not a lock — the fence still refuses such a run loudly at
-    // wake time, which is the actual safety property.
+    // disclosure of impact, not a lock — such a run is re-pinned at wake time like the
+    // ones counted here, and its journal records it.
     let paused = scheduler.list_paused().await?.len();
 
     // 3. Decide.
@@ -833,15 +833,12 @@ mod tests {
         assert!(matches!(d, PushDecision::Apply(_)), "{d:?}");
     }
 
-    // ---- WHOLE-SLICE FIX 1: a push strands every paused run -------------------------
+    // ---- A push reaches every paused run ------------------------------------------
     //
-    // The fence is `{base}#cfg{generation}`, a push advances the generation, and a
-    // journalled paused run whose recorded version no longer matches is recorded terminal
-    // `Failed` on its next wake. Demonstrated against the real binary: a PURE-ADDITION
-    // push (which the removal-only guard deliberately does not prompt for) printed
-    // `pushed: config now at v1443` at exit 0, and the next `worker serve --once` left the
-    // run `failed` with `stale: config changed (version fence mismatch: recorded
-    // v1#cfg1442, current v1#cfg1443)` — unrecoverable through the product.
+    // The fence is `{base}#cfg{generation}` and a push advances the generation. A paused
+    // run woken after it is re-pinned to the new generation (gateway v0.16.0, AG-8 #163)
+    // and finishes under the pushed config — so a PURE-ADDITION push, which the
+    // removal-only guard does not prompt for, still changes in-flight work.
 
     /// The behaviour change: entity removals are not the only lethal push.
     #[test]
@@ -854,7 +851,7 @@ mod tests {
                  need consent: {diff:?}"
             ),
             other => panic!(
-                "a push that would terminally kill 3 paused runs must not apply silently: \
+                "a push that would move 3 paused runs onto new config must not apply silently: \
                  {other:?}"
             ),
         }
@@ -1474,7 +1471,7 @@ mod tests {
         ignore = "needs a Postgres at $DATABASE_URL; see README, Postgres-backed tests"
     )]
     #[tokio::test]
-    async fn a_pure_addition_prompts_and_names_the_paused_runs_it_would_strand() {
+    async fn a_pure_addition_prompts_and_names_the_paused_runs_it_would_move() {
         let Some(url) = db_url() else { return };
         let t = crate::test_tenant::TestTenant::new(&url).await;
         let src = t.stores().config;
@@ -1514,16 +1511,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
 
         let prompt = shown.expect(
-            "a pure ADDITION with a paused run must PROMPT — this is the whole finding: the \
-             removal-only guard let it apply silently and the run then failed terminally on \
-             its next wake",
+            "a pure ADDITION with a paused run must PROMPT — the removal-only guard would let \
+             it apply silently, and the run would finish under config its operator never saw",
         );
         assert!(
             prompt.contains("1 run(s) are currently paused"),
             "the prompt must disclose the count it read from the store: {prompt}"
         );
         assert!(
-            prompt.contains("terminally FAIL"),
+            prompt.contains("resume under the NEW config"),
             "and the consequence: {prompt}"
         );
         assert!(

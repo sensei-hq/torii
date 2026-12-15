@@ -637,8 +637,8 @@ impl RunCharges {
         // holds the run's lock, which is held across the journal read below so none can start.
         let mut drive_lock = None;
         let terminal = match schedule.as_ref() {
-            // `rejected` (a person turned the run down at a gate) is written by the drive
-            // that ends the run, exactly like `completed` and `failed`.
+            // `rejected` (the engine refused the wake at the version fence) is final as
+            // written, exactly like `completed` and `failed`: nothing drives the run after it.
             Some((s, _, _, _)) if matches!(s.as_str(), "completed" | "failed" | "rejected") => true,
             Some((s, _, claimed, abandoned)) if s == "cancelled" => {
                 if !claimed {

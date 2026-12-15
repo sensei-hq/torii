@@ -1,39 +1,36 @@
-# docs/CHECKPOINT.md — current state (update per commit, overwrite, <40 lines)
+# docs/CHECKPOINT.md — current state (overwrite per commit, <40 lines)
 
-Slice: Phase 0+1 — re-pin torii to gateway v0.16.0 and keep its store contracts.
-Branch `chore/repin-gateway-v0.16.0` (worktree `/Users/Jerry/Developer/torii-repin`), PR to `develop`.
+Slice: gateway #239–#241 (top priority, 2026-12-15), coordinated from torii.
 
-Done:
-- All 14 sensei-* pins at `tag = "v0.16.0"`; workspace compiles with `[patch]` stripped.
-- Store: `check_caps` on append/compact; `pending` + `rejected` in `runs.run_status`;
-  `enqueue_pending`, `renew_lease`, `subscribe` (LISTEN/NOTIFY, per-tenant channel).
-- `rejected` is terminal everywhere: store allowlist, budget settle, runs-page filters, admin.
-- `config push` prompt, fence error and CLI README say what v0.16.0 does: a paused run is
-  re-pinned across a generation move; a changed fence base is `rejected`.
-- Registry dir: `min_output_tokens` rendered; `OnSemantic` skills refused.
+Done
+- Torii re-pinned to gateway v0.16.0 with the store contracts (PR #63, merged).
+- Execution plane from the catalog router type and the engine's record (PR #64, merged).
+- sensei-hq/torii is public; Actions run on the public-repo allowance.
+- Gateway PR #236 (egress proxy) merged; gateway #237, #238 filed.
 
-- PR #64 (`feat/execution-plane`, stacked on #63): plane from `catalog.routers.router_type`
-  and `Attempt.location`; the adapter-name heuristic is gone.
+In progress
+- Gateway #239 structured output / tool_choice, #240 per-caller BYOK key
+  injection, #241 per-request cost attribution + caller budget caps.
+  Design workflow running against the worktree
+  `/Users/Jerry/Developer/gateway-239-241` (detached at gateway main e374e4b).
+  Never touch `/Users/Jerry/Developer/gateway` (user's checkout).
 
-BLOCKED on the user: torii's GitHub Actions do not start (billing: "recent account payments
-have failed or your spending limit needs to be increased"), so #63/#64 (and #62) show every
-check red in ~2s. Everything CI runs passes locally. Merge needs billing fixed or an explicit
-go-ahead to merge on local evidence.
+Remaining
+- Build #239–#241 test-first, one branch per issue, PRs against gateway main.
+- Tag gateway v0.17.0 (needs the user's go-ahead), then re-pin torii and do
+  torii #47 (gate authorization) and #51 (run/agent HTTP API).
+- PR #62 is stale against develop (predates the re-pin; does not compile) —
+  rebase it, then #21 CI hardening.
+- Dependabot security updates fail on the root `[patch]` to `../gateway`.
 
-Next slices: (1) merge #63 then #64; (2) #21 CI hardening + PR #62 once Actions run;
-(3) cut gateway v0.17.0 (main has #193 gate auth, #156; needs the user's go-ahead to tag),
-re-pin, then #47 and #51.
+Next command
+- `gh pr list -R sensei-hq/gateway` once the design workflow returns specs.
 
-Next command: `gh pr checks 63` (after billing is fixed: `gh run rerun --failed`).
+Open questions
+- None blocking.
 
-Verify locally (scratch DB, never the dev DB on 55322):
-  docker start torii-repin-db   # supabase/postgres on :55499, schema already applied
-  export DATABASE_URL=postgresql://supabase_admin:postgres@localhost:55499/postgres
-  CARGO_TARGET_DIR=$PWD/target cargo test --workspace --no-fail-fast
-
-Open questions: none blocking.
-Known-broken: none in this branch. Existing databases need `dbd reconcile` (from `database/`)
-before this deploys — the enum gained two labels. Local `[patch]` builds follow whatever branch
-`../gateway` is on; validate against the tag with the patch stripped, as CI does.
-Gateway: PR #236 merged 2026-12-15; `main` is past v0.16.0 (#193–#209, #156) and unreleased.
-Filed gateway #237 (direct dispatch records cloud) and #238 (no frontmatter for OnSemantic).
+Known-broken
+- Existing databases need `dbd reconcile` from `database/` before deploying
+  develop: `runs.run_status` gained `pending` and `rejected`.
+- Scratch DB container `torii-repin-db` (:55499) and worktree
+  `/Users/Jerry/Developer/torii-repin` are still present.

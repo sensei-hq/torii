@@ -1121,3 +1121,290 @@ async fn a_drive_ending_on_a_cancelled_run_releases_its_claim_and_keeps_it_cance
         assert!(at > cancelled_at, "record #{how} moves updated_at");
     }
 }
+
+/// AG-8 #162: a detached submit is queued, not in flight — it reads back `pending`, has had no
+/// attempt, and is claimed (once) as soon as it is due.
+#[cfg_attr(
+    not(have_database_url),
+    ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
+)]
+#[tokio::test]
+async fn a_detached_enqueue_is_pending_until_claimed_and_claimed_exactly_once() {
+    let Some(pool) = pool().await else { return };
+    let t = Tenant::new(&pool).await;
+    let s = t.scheduler();
+    let r = run();
+    s.enqueue_pending(r, &sg(), ts(1_000)).await.unwrap();
+    let st = s.status(r).await.unwrap().unwrap();
+    assert_eq!(st.status, RunStatus::Pending);
+    assert_eq!(st.next_wake, Some(ts(1_000)), "due at the enqueue instant");
+    assert_eq!(s.wake_attempts(r).await.unwrap(), Some(0), "never driven");
+    assert!(
+        s.enqueue_pending(r, &sg(), ts(1_000)).await.is_err(),
+        "a duplicate detached submit is loud"
+    );
+    assert!(
+        s.claim_due(ts(999), Duration::seconds(60), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "not claimed before it is due"
+    );
+    let claimed = s
+        .claim_due(ts(1_000), Duration::seconds(60), 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed.iter().map(|(r, _)| *r).collect::<Vec<_>>(), vec![r]);
+    assert_eq!(
+        s.status(r).await.unwrap().unwrap().status,
+        RunStatus::Waking
+    );
+    assert!(
+        s.claim_due(ts(1_000), Duration::seconds(60), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "claimed once"
+    );
+    t.drop_tenant().await;
+}
+
+/// A queued run can be cancelled before it ever runs; it is then never claimed, and it is
+/// neither counted nor pruned as terminal while it is still `pending`.
+#[cfg_attr(
+    not(have_database_url),
+    ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
+)]
+#[tokio::test]
+async fn a_pending_run_is_cancellable_and_never_pruned_while_queued() {
+    let Some(pool) = pool().await else { return };
+    let t = Tenant::new(&pool).await;
+    let s = t.scheduler();
+    let (queued, dropped) = (run(), run());
+    s.enqueue_pending(queued, &sg(), ts(1_000)).await.unwrap();
+    s.enqueue_pending(dropped, &sg(), ts(1_000)).await.unwrap();
+    s.cancel(dropped).await.unwrap();
+    assert_eq!(
+        s.status(dropped).await.unwrap().unwrap().status,
+        RunStatus::Cancelled
+    );
+    let far = Utc::now() + Duration::days(3650);
+    assert_eq!(s.count_terminal_before(far).await.unwrap(), 1);
+    assert_eq!(s.prune_terminal(far).await.unwrap(), 1);
+    assert_eq!(
+        s.status(queued).await.unwrap().unwrap().status,
+        RunStatus::Pending,
+        "a queued run is never pruned, however old"
+    );
+    let claimed = s
+        .claim_due(ts(2_000), Duration::seconds(60), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+        vec![queued],
+        "the cancelled run is never claimed"
+    );
+    t.drop_tenant().await;
+}
+
+/// AG-8 #137: a run a person turned down is `rejected` — a terminal status of its own, kept
+/// as written and pruned like every other terminal row.
+#[cfg_attr(
+    not(have_database_url),
+    ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
+)]
+#[tokio::test]
+async fn a_rejected_run_reads_back_rejected_and_is_prunable() {
+    let Some(pool) = pool().await else { return };
+    let t = Tenant::new(&pool).await;
+    let s = t.scheduler();
+    let r = run();
+    s.enqueue(r, &sg(), ts(1_000)).await.unwrap();
+    s.record_terminal(r, RunStatus::Rejected, Some("declined by approver"))
+        .await
+        .unwrap();
+    let st = s.status(r).await.unwrap().unwrap();
+    assert_eq!(st.status, RunStatus::Rejected);
+    assert_eq!(st.reason.as_deref(), Some("declined by approver"));
+    s.cancel(r).await.unwrap();
+    assert_eq!(
+        s.status(r).await.unwrap().unwrap().status,
+        RunStatus::Rejected,
+        "cancel never rewrites a rejected run"
+    );
+    let far = Utc::now() + Duration::days(3650);
+    assert_eq!(s.prune_terminal(far).await.unwrap(), 1);
+    assert!(s.status(r).await.unwrap().is_none());
+    t.drop_tenant().await;
+}
+
+/// Wait for a hint, or `false` after `ms`.
+async fn hinted_within(rx: &dyn orchestrator_core::WakeReceiver, ms: u64) -> bool {
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_millis(ms), rx.changed()).await,
+        Ok(Ok(()))
+    )
+}
+
+/// AG-8 #164: a wake hint is a database notification, so it reaches a subscriber in ANOTHER
+/// process (here: another store instance on its own connection) — and only subscribers of the
+/// same tenant. Every transition that makes a row claimable hints; one that does not, does not.
+#[cfg_attr(
+    not(have_database_url),
+    ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
+)]
+#[tokio::test]
+async fn wake_hints_cross_store_instances_and_stay_inside_the_tenant() {
+    let Some(pool) = pool().await else { return };
+    let (t, other) = (Tenant::new(&pool).await, Tenant::new(&pool).await);
+    let hint = t.scheduler().subscribe();
+    // The subscription announces itself with one hint once it is listening (anything that
+    // happened before that instant must be re-checked); after it, the channel is quiet.
+    assert!(hinted_within(&*hint, 10_000).await, "listening");
+    assert!(!hinted_within(&*hint, 300).await, "quiet once listening");
+
+    // Another tenant's wake is not this tenant's business.
+    other
+        .scheduler()
+        .enqueue_pending(run(), &sg(), ts(1_000))
+        .await
+        .unwrap();
+    assert!(
+        !hinted_within(&*hint, 500).await,
+        "another tenant's hint leaked"
+    );
+
+    // A different store instance of the SAME tenant: its transitions arrive.
+    let writer = t.scheduler();
+    let r = run();
+    writer.enqueue_pending(r, &sg(), ts(1_000)).await.unwrap();
+    assert!(hinted_within(&*hint, 10_000).await, "enqueue_pending hints");
+
+    writer
+        .claim_due(ts(1_000), Duration::seconds(60), 10)
+        .await
+        .unwrap();
+    writer
+        .record_paused(r, None, "awaiting a person")
+        .await
+        .unwrap();
+    assert!(
+        !hinted_within(&*hint, 500).await,
+        "a pause with no deadline arms nothing"
+    );
+    writer.force_wake(r, ts(2_000)).await.unwrap();
+    assert!(hinted_within(&*hint, 10_000).await, "force_wake hints");
+
+    writer
+        .claim_due(ts(2_000), Duration::seconds(60), 10)
+        .await
+        .unwrap();
+    writer
+        .record_paused(r, Some(ts(3_000)), "timer")
+        .await
+        .unwrap();
+    assert!(
+        hinted_within(&*hint, 10_000).await,
+        "a deadline pause hints"
+    );
+
+    writer
+        .claim_due(ts(3_000), Duration::seconds(60), 10)
+        .await
+        .unwrap();
+    writer
+        .record_wake_failed(r, ts(4_000), "boom")
+        .await
+        .unwrap();
+    assert!(
+        hinted_within(&*hint, 10_000).await,
+        "a backed-off retry hints"
+    );
+
+    // A transition that did not happen hints nothing.
+    writer.force_wake(run(), ts(5_000)).await.unwrap();
+    assert!(!hinted_within(&*hint, 500).await, "a no-op hinted");
+
+    t.drop_tenant().await;
+    other.drop_tenant().await;
+}
+
+/// AG-8 #165: renewing touches only this tenant's `waking` row.
+#[cfg_attr(
+    not(have_database_url),
+    ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
+)]
+#[tokio::test]
+async fn renew_lease_is_scoped_to_the_tenant() {
+    let Some(pool) = pool().await else { return };
+    let (t, other) = (Tenant::new(&pool).await, Tenant::new(&pool).await);
+    let r = run();
+    // The same run id in two tenants is two runs.
+    t.scheduler().enqueue(r, &sg(), ts(1_000)).await.unwrap();
+    other
+        .scheduler()
+        .enqueue(r, &sg(), ts(1_000))
+        .await
+        .unwrap();
+    other.scheduler().renew_lease(r, ts(1_050)).await.unwrap();
+    let lease = Duration::seconds(60);
+    let mine = t.scheduler().claim_due(ts(1_061), lease, 10).await.unwrap();
+    assert_eq!(
+        mine.len(),
+        1,
+        "the other tenant's renewal must not extend this lease"
+    );
+    assert!(
+        other
+            .scheduler()
+            .claim_due(ts(1_061), lease, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the renewed lease holds"
+    );
+    t.drop_tenant().await;
+    other.drop_tenant().await;
+}
+
+/// AG-8 #138: an over-cap signal payload is refused before anything is written — no event
+/// row, and no `runs.runs` row either.
+#[cfg_attr(
+    not(have_database_url),
+    ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
+)]
+#[tokio::test]
+async fn an_over_cap_signal_is_refused_and_writes_no_row() {
+    let Some(pool) = pool().await else { return };
+    let t = Tenant::new(&pool).await;
+    let j = t.journal();
+    let r = run();
+    j.append(r, started()).await.unwrap();
+    let huge =
+        serde_json::Value::String("x".repeat(orchestrator_core::MAX_SIGNAL_PAYLOAD_BYTES + 1));
+    let err = j
+        .append(
+            r,
+            JournalEvent::SignalReceived {
+                node: orchestrator_core::NodeId("gate".into()),
+                payload: huge,
+            },
+        )
+        .await
+        .expect_err("an over-cap payload must be refused");
+    assert!(
+        matches!(err, JournalError::PayloadTooLarge { .. }),
+        "{err:?}"
+    );
+    let (n,): (i64,) = sqlx::query_as(
+        "select count(*) from runs.journal_events where tenant_id = $1 and run_id = $2",
+    )
+    .bind(t.id)
+    .bind(r.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "only RunStarted is stored");
+    t.drop_tenant().await;
+}

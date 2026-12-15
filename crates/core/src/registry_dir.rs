@@ -610,7 +610,7 @@ mod tests {
             confirm_tools: vec!["deploy".into()],
             confirm_timeout: Some(chrono::Duration::hours(2)),
             escalate_to: None,
-            min_output_tokens: None,
+            min_output_tokens: Some(600),
         }
     }
 
@@ -719,6 +719,42 @@ mod tests {
             json(&SkillDef::from_frontmatter(&md).unwrap()),
             json(&empty)
         );
+    }
+
+    /// AG-8 #154: the output floor is a frontmatter key — a pull that dropped it would have the
+    /// next push erase the floor.
+    #[test]
+    fn an_agents_output_floor_is_rendered_and_parses_back() {
+        let mut a = agent("floored");
+        a.min_output_tokens = Some(600);
+        let md = render_agent(&a).unwrap();
+        assert!(md.contains("min_output_tokens: 600\n"), "{md}");
+        assert_eq!(
+            AgentDefinition::from_frontmatter(&md)
+                .unwrap()
+                .min_output_tokens,
+            Some(600)
+        );
+        assert!(
+            !render_agent(&agent("plain"))
+                .unwrap()
+                .contains("min_output_tokens"),
+            "no floor, no key"
+        );
+    }
+
+    /// Skill frontmatter has no key for semantic activation, so such a skill is refused by
+    /// name — never written as an always-on skill.
+    #[test]
+    fn a_semantically_activated_skill_is_refused_not_written_as_always_on() {
+        let mut s = skill("fuzzy");
+        s.activation = Activation::OnSemantic { threshold: 0.7 };
+        let e = render_skill(&s).expect_err("must refuse");
+        assert!(matches!(e, PullError::Unrepresentable(_)), "{e:?}");
+        let m = e.to_string();
+        for needle in ["skill \"fuzzy\"", "semantic activation"] {
+            assert!(m.contains(needle), "{needle:?} not in: {m}");
+        }
     }
 
     /// A value the frontmatter subset cannot carry is refused — naming the entity and the

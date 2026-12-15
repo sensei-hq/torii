@@ -36,6 +36,17 @@ test('statusTone: only failed is an alarm; paused/cancelled are not errors', () 
 	expect(statusTone('cancelled')).toBe('mute')
 })
 
+test('a queued or rejected run has a filter, a label and a calm tone', () => {
+	// the gateway rejects a filter it does not list, so the two lists have to agree
+	expect(RUN_STATUS_FILTERS).toContain('pending')
+	expect(RUN_STATUS_FILTERS).toContain('rejected')
+	expect(statusLabel('pending')).toBe('Queued')
+	expect(statusLabel('rejected')).toBe('Rejected')
+	// queued is waiting, and a rejection is a decision someone made — neither is an alarm
+	expect(statusTone('pending')).toBe('mute')
+	expect(statusTone('rejected')).toBe('mute')
+})
+
 test('statusTone: a missing or unknown status is mute, never a fabricated failure', () => {
 	// a charge is legible before the driver writes a schedule row
 	expect(statusTone(null)).toBe('mute')

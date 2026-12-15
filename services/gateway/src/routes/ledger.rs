@@ -2018,6 +2018,11 @@ mod run_detail_read {
             q(None, None, Some("unscheduled")).status().unwrap(),
             Some("unscheduled")
         );
+        // Every lifecycle value the scheduler can write is a filter — a run that is queued or
+        // was rejected has to be findable.
+        for status in ["pending", "rejected"] {
+            assert_eq!(q(None, None, Some(status)).status().unwrap(), Some(status));
+        }
         let why = q(None, None, Some("nope"))
             .status()
             .expect_err("an unknown status is refused");

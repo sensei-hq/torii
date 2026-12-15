@@ -867,6 +867,51 @@ async fn settle_converts_the_reservation_to_spend_and_a_terminal_settle_releases
     o.drop_all().await;
 }
 
+/// AG-8 #137: a run a person rejected at a gate is over. Its charge closes like any other
+/// terminal run's — the unspent reservation goes back to every charged node — and it is
+/// counted among the terminal runs an open charge still holds.
+#[cfg_attr(
+    not(have_database_url),
+    ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
+)]
+#[tokio::test]
+async fn a_rejected_runs_charge_is_settled_and_its_reservation_released() {
+    let Some(pool) = pool().await else { return };
+    let mut o = Org::new(&pool).await;
+    let u = o.user(&[o.personal_u]).await;
+    let c = o.charges();
+    let j = o.journal();
+    let sched = PgSchedulerStore::new(pool.clone(), o.tenant);
+    let run = RunId(Uuid::new_v4());
+    c.admit(run, u, Some(3 * DOLLAR)).await.unwrap();
+    sched
+        .enqueue(run, &Graph { nodes: vec![] }, chrono::Utc::now())
+        .await
+        .unwrap();
+    priced_run(&j, run, 3 * DOLLAR, &[DOLLAR]).await;
+    sched
+        .record_terminal(run, RunStatus::Rejected, Some("declined"))
+        .await
+        .unwrap();
+
+    let far = chrono::Utc::now() + chrono::Duration::days(1);
+    assert_eq!(
+        c.open_terminal_before(far).await.unwrap(),
+        1,
+        "a rejected run with an open charge is a terminal run prune must keep"
+    );
+    assert_eq!(c.settle_pending(&j).await.unwrap(), 1);
+    for node in [o.team_a, o.personal_u, o.org] {
+        assert_eq!(
+            o.reserved(node).await,
+            "0.000000",
+            "released at node {node}"
+        );
+    }
+    assert_eq!(c.open_terminal_before(far).await.unwrap(), 0, "closed");
+    o.drop_all().await;
+}
+
 /// What `run wake --budget-usd` does once `check_raise` admitted a move: journal the new cap, then
 /// bring the reservation down to what the cap in force needs.
 async fn commit_cap(c: &RunCharges, j: &PgJournal, run: RunId, total: u64) {

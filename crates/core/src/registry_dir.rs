@@ -231,7 +231,7 @@ pub fn render_agent(a: &AgentDefinition) -> Result<String, PullError> {
         confirm_tools,
         confirm_timeout,
         escalate_to,
-        min_output_tokens: _,
+        min_output_tokens,
     } = a;
     let what = format!("agent {name:?}");
     single_line(&what, "name", [name.as_str()])?;
@@ -289,6 +289,9 @@ pub fn render_agent(a: &AgentDefinition) -> Result<String, PullError> {
     if let Some(e) = escalate_to {
         fm.scalar("escalate_to", e);
     }
+    if let Some(floor) = min_output_tokens {
+        fm.scalar("min_output_tokens", &floor.to_string());
+    }
     let md = fm.finish(system_prompt);
 
     let back = AgentDefinition::from_frontmatter(&md).map_err(|e| unparsable(&what, e))?;
@@ -321,7 +324,13 @@ pub fn render_skill(s: &SkillDef) -> Result<String, PullError> {
             single_line(&what, "activation", kw.iter().map(String::as_str))?;
             fm.list("activate_on", kw);
         }
-        Activation::OnSemantic { .. } => {}
+        // Skill frontmatter has no key for a similarity threshold; writing the skill without
+        // one would make it always-on the next time the directory is pushed.
+        Activation::OnSemantic { .. } => {
+            return Err(PullError::Unrepresentable(format!(
+                "{what}: semantic activation has no frontmatter form; nothing was written"
+            )));
+        }
     }
     let md = fm.finish(body);
 

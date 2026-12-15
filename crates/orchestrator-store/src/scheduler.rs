@@ -3,8 +3,11 @@
 use chrono::{DateTime, Utc};
 use orchestrator_core::{
     Graph, OrchestratorError, RunId, RunLock, RunStatus, ScheduledRun, SchedulerStore, WakeAttempt,
+    WakeReceiver,
 };
 use sqlx::PgPool;
+use sqlx::postgres::PgListener;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{store_err, store_err_ser};
@@ -154,6 +157,76 @@ impl SchedulerStore for PgSchedulerStore {
         Ok(())
     }
 
+    /// AG-8 #162: the detached submit — `pending`, due at `now`, never driven (`attempts` 0,
+    /// no lease). The insert and its wake hint are one statement, so a hint is sent exactly
+    /// when a row landed.
+    async fn enqueue_pending(
+        &self,
+        run: RunId,
+        graph: &Graph,
+        now: DateTime<Utc>,
+    ) -> Result<(), OrchestratorError> {
+        let g = serde_json::to_value(graph).map_err(store_err_ser)?;
+        let landed = sqlx::query(
+            "with ins as ( \
+                 insert into runs.scheduled_runs \
+                 (tenant_id, run_id, graph, status, next_wake, attempts, updated_at) \
+                 values ($1, $2, $3, 'pending', $4, 0, now()) \
+                 on conflict (tenant_id, run_id) do nothing \
+                 returning 1) \
+             select pg_notify($5, '') from ins",
+        )
+        .bind(self.tenant)
+        .bind(run.0)
+        .bind(g)
+        .bind(now)
+        .bind(wake_channel(self.tenant))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(store_err)?;
+        if landed.is_none() {
+            return Err(OrchestratorError::Store(format!(
+                "duplicate submit for run {run:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// AG-8 #164: wake hints over `LISTEN`/`NOTIFY` on this tenant's channel, so a hint
+    /// written by any process reaches every subscribed worker. The listener runs on its own
+    /// connection in a background task that ends when the receiver is dropped.
+    ///
+    /// The receiver hints once as soon as it is listening, and again after every reconnect:
+    /// a notification sent while nobody was listening is gone, and "re-check" is the only
+    /// honest answer to that gap. Must be called inside a Tokio runtime.
+    fn subscribe(&self) -> Box<dyn WakeReceiver> {
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(listen_for_wakes(
+            self.pool.clone(),
+            wake_channel(self.tenant),
+            tx,
+        ));
+        Box::new(PgWakeReceiver {
+            rx: tokio::sync::Mutex::new(rx),
+        })
+    }
+
+    /// AG-8 #165: a live drive keeps its lease. Conditional on `waking`; anything else is a
+    /// no-op.
+    async fn renew_lease(&self, run: RunId, now: DateTime<Utc>) -> Result<(), OrchestratorError> {
+        sqlx::query(
+            "update runs.scheduled_runs set claimed_at = $3, updated_at = now() \
+             where tenant_id = $1 and run_id = $2 and status = 'waking'",
+        )
+        .bind(self.tenant)
+        .bind(run.0)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(store_err)?;
+        Ok(())
+    }
+
     async fn record_paused(
         &self,
         run: RunId,
@@ -162,19 +235,26 @@ impl SchedulerStore for PgSchedulerStore {
     ) -> Result<(), OrchestratorError> {
         // AG-3: a drive that recorded a pause SUCCEEDED — the consecutive-failure count and the
         // last recorded error restart, in the same conditional-on-waking UPDATE.
-        let res = sqlx::query(
-            "update runs.scheduled_runs set status = 'paused', next_wake = $3, claimed_at = null, \
-                    reason = $4, attempts = 0, last_wake_error = null, updated_at = now() \
-             where tenant_id = $1 and run_id = $2 and status = 'waking'",
+        // AG-8 #164: a pause WITH a deadline is a scheduled wake and hints; one without arms
+        // nothing (its wake is `force_wake`, which hints).
+        let moved = sqlx::query(
+            "with upd as ( \
+                 update runs.scheduled_runs set status = 'paused', next_wake = $3, \
+                        claimed_at = null, reason = $4, attempts = 0, last_wake_error = null, \
+                        updated_at = now() \
+                 where tenant_id = $1 and run_id = $2 and status = 'waking' \
+                 returning next_wake) \
+             select case when next_wake is not null then pg_notify($5, '')::text end from upd",
         )
         .bind(self.tenant)
         .bind(run.0)
         .bind(next_wake)
         .bind(reason)
-        .execute(&self.pool)
+        .bind(wake_channel(self.tenant))
+        .fetch_optional(&self.pool)
         .await
         .map_err(store_err)?;
-        if res.rows_affected() == 0 {
+        if moved.is_none() {
             self.release_cancelled_claim(run).await?;
         }
         Ok(())
@@ -218,11 +298,14 @@ impl SchedulerStore for PgSchedulerStore {
         // AG-3: on a `waking` row `next_wake` is the retry deadline `begin_wake_attempt` armed,
         // so a lost drive is reclaimed only past BOTH its lease and its backoff (a NULL
         // `next_wake` — a submit lost mid-drive — is reclaimed on the lease alone).
+        // AG-8 #162: a `pending` row was never driven and holds no lease; it is due from its
+        // `next_wake` (the enqueue instant).
         let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
             "with due as materialized ( \
                  select run_id from runs.scheduled_runs \
                  where tenant_id = $1 \
                    and ((status = 'paused' and next_wake is not null and next_wake <= $2) \
+                     or (status = 'pending' and (next_wake is null or next_wake <= $2)) \
                      or (status = 'waking' and claimed_at < $3 \
                          and (next_wake is null or next_wake <= $2))) \
                  order by next_wake nulls last \
@@ -304,19 +387,24 @@ impl SchedulerStore for PgSchedulerStore {
         retry_at: DateTime<Utc>,
         error: &str,
     ) -> Result<(), OrchestratorError> {
-        let res = sqlx::query(
-            "update runs.scheduled_runs set status = 'paused', next_wake = $3, claimed_at = null, \
-                    reason = $4, last_wake_error = $4, updated_at = now() \
-             where tenant_id = $1 and run_id = $2 and status = 'waking'",
+        // AG-8 #164: a backed-off retry is a scheduled wake — hint when the row moved.
+        let moved = sqlx::query(
+            "with upd as ( \
+                 update runs.scheduled_runs set status = 'paused', next_wake = $3, \
+                        claimed_at = null, reason = $4, last_wake_error = $4, updated_at = now() \
+                 where tenant_id = $1 and run_id = $2 and status = 'waking' \
+                 returning 1) \
+             select pg_notify($5, '') from upd",
         )
         .bind(self.tenant)
         .bind(run.0)
         .bind(retry_at)
         .bind(error)
-        .execute(&self.pool)
+        .bind(wake_channel(self.tenant))
+        .fetch_optional(&self.pool)
         .await
         .map_err(store_err)?;
-        if res.rows_affected() == 0 {
+        if moved.is_none() {
             self.release_cancelled_claim(run).await?;
         }
         Ok(())
@@ -379,13 +467,18 @@ impl SchedulerStore for PgSchedulerStore {
     }
 
     async fn force_wake(&self, run: RunId, now: DateTime<Utc>) -> Result<(), OrchestratorError> {
+        // AG-8 #164: hints when a paused row was actually re-armed.
         sqlx::query(
-            "update runs.scheduled_runs set next_wake = $3, updated_at = now() \
-             where tenant_id = $1 and run_id = $2 and status = 'paused'",
+            "with upd as ( \
+                 update runs.scheduled_runs set next_wake = $3, updated_at = now() \
+                 where tenant_id = $1 and run_id = $2 and status = 'paused' \
+                 returning 1) \
+             select pg_notify($4, '') from upd",
         )
         .bind(self.tenant)
         .bind(run.0)
         .bind(now)
+        .bind(wake_channel(self.tenant))
         .execute(&self.pool)
         .await
         .map_err(store_err)?;
@@ -426,7 +519,78 @@ impl SchedulerStore for PgSchedulerStore {
 /// so they cannot drift apart. A compile-time `const` of SQL literals, never input. An
 /// allowlist, deliberately: with `not in ('paused','waking')` a status this build does not
 /// recognise would be DELETED by default; here it is kept.
-const TERMINAL_STATUS_LITERALS: &str = "'completed','failed','cancelled'";
+const TERMINAL_STATUS_LITERALS: &str = "'completed','failed','cancelled','rejected'";
+
+/// The `NOTIFY` channel this tenant's wake hints travel on. One channel per tenant: a
+/// subscriber hears nothing about another tenant's runs, not even that one changed.
+/// 47 bytes, inside Postgres's 63-byte identifier limit.
+fn wake_channel(tenant: Uuid) -> String {
+    format!("torii_run_wake_{}", tenant.simple())
+}
+
+/// How long the listener waits before reconnecting after a failed connect.
+const LISTEN_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The receiving end of [`PgSchedulerStore::subscribe`]. Hints are coalesced: the channel
+/// holds one, and a flood while the driver is busy is one re-check.
+struct PgWakeReceiver {
+    rx: tokio::sync::Mutex<mpsc::Receiver<()>>,
+}
+
+#[async_trait::async_trait]
+impl WakeReceiver for PgWakeReceiver {
+    async fn changed(&self) -> Result<(), OrchestratorError> {
+        match self.rx.lock().await.recv().await {
+            Some(()) => Ok(()),
+            // The listener task is gone (its runtime shut down): never signal again, so the
+            // driver falls back to its poll interval instead of spinning on a dead channel.
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// The listener behind one subscription: `LISTEN` on `channel`, forward every notification
+/// as a coalesced hint, and reconnect for as long as the receiver lives.
+async fn listen_for_wakes(pool: PgPool, channel: String, tx: mpsc::Sender<()>) {
+    // A full channel already holds a hint the driver has not consumed; dropping this one
+    // loses nothing.
+    let hint = |tx: &mpsc::Sender<()>| {
+        let _ = tx.try_send(());
+    };
+    loop {
+        let connected = async {
+            let mut l = PgListener::connect_with(&pool).await?;
+            l.listen(&channel).await?;
+            Ok::<_, sqlx::Error>(l)
+        };
+        let mut listener = tokio::select! {
+            _ = tx.closed() => return,
+            l = connected => match l {
+                Ok(l) => l,
+                Err(_) => {
+                    // No hint here: with no connection the poll interval owns liveness, and
+                    // hinting on every failed attempt would turn an outage into a busy loop.
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        _ = tokio::time::sleep(LISTEN_RETRY) => continue,
+                    }
+                }
+            },
+        };
+        // Listening from here on. Whatever was notified before this instant was missed.
+        hint(&tx);
+        loop {
+            tokio::select! {
+                _ = tx.closed() => return,
+                n = listener.try_recv() => match n {
+                    Ok(Some(_)) => hint(&tx),
+                    // The connection dropped (`None`) or failed: reconnect, which hints.
+                    Ok(None) | Err(_) => break,
+                },
+            }
+        }
+    }
+}
 
 /// G4-2 (torii#49): a terminal run whose budget charge (`runs.run_charges`) is still open is not
 /// prunable — the charge is found through its schedule row, so deleting the row before the final

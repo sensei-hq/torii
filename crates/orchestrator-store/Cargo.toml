@@ -17,6 +17,8 @@ serde = "1"
 serde_json = "1"
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json"] }
 uuid = { version = "1", features = ["v4"] }
+# The wake-hint listener (AG-8 #164): one background task and a channel per subscription.
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 # The gateway's store conformance suite (TM-3) — the contract these stores must keep.

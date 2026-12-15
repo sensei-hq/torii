@@ -606,6 +606,11 @@ fn usage(total: u32) -> TokenUsage {
 /// unversioned fence base the other e2e tests use. Needed only by the fence-composition
 /// test below: a worker that never pins a generation can never observe a fence drift.
 async fn fresh_worker_pinned(db: &Db, at: DateTime<Utc>) -> (Scheduler, CallLog) {
+    fresh_worker_pinned_as(db, at, "v1").await
+}
+
+/// [`fresh_worker_pinned`] with the fence base chosen — what `TORII_FENCE_VERSION` sets.
+async fn fresh_worker_pinned_as(db: &Db, at: DateTime<Utc>, base: &str) -> (Scheduler, CallLog) {
     let journal = Arc::new(PgJournal::new(db.pool().await, db.tenant));
     let (gw, calls) = recording_gateway().await;
     let clock = FakeClock::new(at);
@@ -613,7 +618,7 @@ async fn fresh_worker_pinned(db: &Db, at: DateTime<Utc>) -> (Scheduler, CallLog)
     let handle = RegistryHandle::from_source(&config_source)
         .await
         .expect("a registry handle over the shared config source");
-    let exec = Executor::new(Arc::new(gw), journal.clone(), "v1")
+    let exec = Executor::new(Arc::new(gw), journal.clone(), base)
         .with_content_store(Arc::new(PgContentStore::new(db.pool().await, db.tenant)))
         .with_registry_handle(handle)
         .with_clock(clock.clone());
@@ -940,34 +945,25 @@ async fn a_cancelled_run_is_never_driven_by_a_later_worker_tick() {
     );
 }
 
-/// SP-DATA-3's AC8 fence-composition arm, SP-DATA-4.1 Task 6: deferred at s3 ("explicitly
-/// deferred testing it"), and made reachable in PRODUCTION by SP-DATA-4's `torii config
-/// push` — a push that lands while a run is paused now strands it, and the whole-slice
-/// review demonstrated the arm by hand rather than as a test. This is that test.
+/// AG-8 #163 (gateway v0.16.0): a registry push under a paused run no longer kills it. The
+/// fence is `{base}#cfg{generation}`; when only the GENERATION moved between the pause and the
+/// wake, the engine re-pins the run to the current generation, journals that it did, and
+/// resumes it under the new config.
 ///
-/// 1. **Process A** — pinned to the durably current config generation *g* via a real
-///    `RegistryHandle::from_source` (exactly how `boot::heavy` wires a worker) — submits
-///    against a gated gateway and the run pauses, durably, with `RunStarted.version =
-///    "v1#cfg{g}"` journaled.
-/// 2. **The generation is bumped** through `store_and_bump_if` — the same atomic
-///    compare-and-swap `torii config push` uses — to `g+1`, with the config CONTENT left
-///    untouched (only the generation moves, so this cannot be mistaken for a content
-///    change tripping some other check).
-/// 3. **Process B** — a FRESH worker that boots its OWN `RegistryHandle::from_source`
-///    against the NOW-drifted generation — ticks. `Executor::start` computes
-///    `self.version = "v1#cfg{g+1}"`, finds the journal's recorded `"v1#cfg{g}"` does not
-///    match, and refuses with `VersionFenceMismatch` BEFORE touching the graph at all.
-/// 4. The scheduler must record that as terminal-`Failed` (never `Paused`, never silently
-///    dropped), naming both generations, and the run must have cost the gateway NOTHING —
-///    the whole point of a fence is refusing before spending.
-/// 5. Afterwards `torii run wake` on the now-`failed` run must say so plainly, not queue
-///    it as if the fence had never fired.
+/// 1. **Process A** — pinned to the durably current generation *g* via a real
+///    `RegistryHandle::from_source` (how `boot::heavy` wires a worker) — submits against a
+///    gated gateway and the run pauses with `RunStarted.version = "v1#cfg{g}"` journaled.
+/// 2. **The generation is bumped** through `store_and_bump_if` — the compare-and-swap
+///    `torii config push` uses — with the content left untouched.
+/// 3. **Process B**, a fresh worker pinned to *g+1*, wakes the run. It must resume, not
+///    fail: a `RunRePinned` naming both generations is in the journal, the model is called
+///    once, and the run completes.
 #[cfg_attr(
     not(have_database_url),
     ignore = "needs a Postgres at $DATABASE_URL; see README, Postgres-backed tests"
 )]
 #[tokio::test]
-async fn a_stale_config_generation_fails_a_wake_at_the_fence_before_spending_anything() {
+async fn a_config_push_under_a_paused_run_re_pins_it_to_the_new_generation() {
     let Some(db) = Db::new().await else { return };
     // It asserts an exact generation twice — `current == Some(gen_before)` and
     // `gen_after == gen_before + 1`. The generation is this test's TENANT's (TM-8c), so no
@@ -1035,7 +1031,7 @@ async fn a_stale_config_generation_fails_a_wake_at_the_fence_before_spending_any
     let served = serve_until_settled(&sched_b, store_a.as_ref(), run).await;
     assert_eq!(served.code, torii::errors::EXIT_OK, "{}", served.text);
 
-    // ---- The run FAILS at the fence — never Completed, never silently re-Paused ----
+    // ---- The run RESUMES under the new generation, and says so in its journal -------
     let after = store_a
         .status(run)
         .await
@@ -1043,19 +1039,119 @@ async fn a_stale_config_generation_fails_a_wake_at_the_fence_before_spending_any
         .expect("the schedule record still exists");
     assert_eq!(
         after.status,
-        RunStatus::Failed,
-        "a drifted-generation wake must be recorded terminal-Failed, not completed or \
-         re-paused: {after:?}"
+        RunStatus::Completed,
+        "a wake across a moved generation resumes the run: {after:?}"
+    );
+    let repins: Vec<(String, String)> = journal_a
+        .load(run)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            JournalEvent::RunRePinned {
+                old_version,
+                new_version,
+            } => Some((old_version, new_version)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        repins,
+        vec![(format!("v1#cfg{gen_before}"), format!("v1#cfg{gen_after}"))],
+        "the journal must record the generation the run left and the one it resumed under"
+    );
+    assert_eq!(
+        calls_for(&calls_b, &marker),
+        1,
+        "the resumed run makes its one model call, under process B"
+    );
+}
+
+/// The fence that remains: a different BASE version (`TORII_FENCE_VERSION`) is not a
+/// generation move, and a run paused under one base is never resumed under another. The
+/// wake is recorded terminal-`Rejected` (the run never ran under the new base), naming both
+/// versions, before anything is spent — and
+/// `torii run wake` afterwards says so plainly.
+#[cfg_attr(
+    not(have_database_url),
+    ignore = "needs a Postgres at $DATABASE_URL; see README, Postgres-backed tests"
+)]
+#[tokio::test]
+async fn a_changed_fence_base_rejects_a_wake_at_the_fence_before_spending_anything() {
+    let Some(db) = Db::new().await else { return };
+    // It asserts an exact generation twice — `current == Some(gen_before)` and
+    // `gen_after == gen_before + 1`. The generation is this test's TENANT's (TM-8c), so no
+    // other test's config write can move it: the isolation a shared lock used to buy.
+
+    let run = RunId(uuid::Uuid::new_v4());
+    let marker = run.0.to_string();
+    let graph = one_node_graph(&marker);
+    let clock = FakeClock::new(DateTime::<Utc>::from_timestamp(4_000_000, 0).unwrap());
+
+    // ---- Process A: submit, PINNED to the config generation at submit time ---------
+    let config_source = PgConfigStore::new(db.pool().await, db.tenant);
+    let handle_a = RegistryHandle::from_source(&config_source)
+        .await
+        .expect("a registry handle over the shared config source");
+    let gen_before = handle_a.snapshot().1;
+
+    let store_a = Arc::new(PgSchedulerStore::new(db.pool().await, db.tenant));
+    let journal_a = Arc::new(PgJournal::new(db.pool().await, db.tenant));
+    let exec_a = Executor::new(Arc::new(gated_gateway().await), journal_a.clone(), "v1")
+        .with_content_store(Arc::new(PgContentStore::new(db.pool().await, db.tenant)))
+        .with_registry_handle(handle_a)
+        .with_clock(clock.clone());
+    let sched_a = Scheduler::new(store_a.clone(), exec_a, journal_a.clone(), clock.clone());
+    let submitted = torii::cmd::run::submit(
+        &sched_a,
+        run,
+        graph.clone(),
+        orchestrator_core::RunBudget::default(),
+        torii::cmd::run::StoreLifetime::Durable,
+        || {},
+    )
+    .await
+    .expect("a paused run is not an error");
+    assert!(
+        submitted.text.starts_with("paused:"),
+        "the gated run must PAUSE (resumable): {}",
+        submitted.text
+    );
+    let deadline = store_a
+        .status(run)
+        .await
+        .unwrap()
+        .expect("a schedule record")
+        .next_wake
+        .expect("a timed pause has a next_wake");
+
+    // ---- Process B: a FRESH worker, pinned to the NOW-DRIFTED generation, ticks ----
+    let (sched_b, calls_b) =
+        fresh_worker_pinned_as(&db, deadline + Duration::seconds(1), "v2").await;
+    let served = serve_until_settled(&sched_b, store_a.as_ref(), run).await;
+    assert_eq!(served.code, torii::errors::EXIT_OK, "{}", served.text);
+
+    // ---- The run is REJECTED at the fence — never Completed, never silently re-Paused ----
+    let after = store_a
+        .status(run)
+        .await
+        .unwrap()
+        .expect("the schedule record still exists");
+    assert_eq!(
+        after.status,
+        RunStatus::Rejected,
+        "a wake under another base version must be recorded terminal-Rejected (it never \
+         ran), not failed, completed or re-paused: {after:?}"
     );
     let reason = after.reason.clone().unwrap_or_default();
     assert!(
-        reason.contains("stale"),
-        "the reason must name the fence miss as stale: {reason}"
+        reason.contains("version fence mismatch"),
+        "the reason must name the fence miss: {reason}"
     );
     assert!(
         reason.contains(&format!("v1#cfg{gen_before}"))
-            && reason.contains(&format!("v1#cfg{gen_after}")),
-        "the reason must name BOTH the recorded and the current generation: {reason}"
+            && reason.contains(&format!("v2#cfg{gen_before}")),
+        "the reason must name BOTH the recorded and the current version: {reason}"
     );
 
     // ---- Zero gateway spend: it must fail AT THE FENCE, before spending anything ---
@@ -1082,8 +1178,8 @@ async fn a_stale_config_generation_fails_a_wake_at_the_fence_before_spending_any
         woken.text
     );
     assert!(
-        woken.text.contains("not queued") && woken.text.contains("failed"),
-        "an operator waking a failed run must be told plainly, not given a silent no-op: {}",
+        woken.text.contains("not queued") && woken.text.contains("rejected"),
+        "an operator waking a rejected run must be told plainly, not given a silent no-op: {}",
         woken.text
     );
 }

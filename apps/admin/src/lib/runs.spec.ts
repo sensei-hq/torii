@@ -42,9 +42,10 @@ test('a queued or rejected run has a filter, a label and a calm tone', () => {
 	expect(RUN_STATUS_FILTERS).toContain('rejected')
 	expect(statusLabel('pending')).toBe('Queued')
 	expect(statusLabel('rejected')).toBe('Rejected')
-	// queued is waiting, and a rejection is a decision someone made — neither is an alarm
+	// queued is just waiting; rejected means the engine refused to run it (its config
+	// moved under it) — something to look at, but not a run that broke
 	expect(statusTone('pending')).toBe('mute')
-	expect(statusTone('rejected')).toBe('mute')
+	expect(statusTone('rejected')).toBe('warning')
 })
 
 test('statusTone: a missing or unknown status is mute, never a fabricated failure', () => {

@@ -895,12 +895,12 @@ mod tests {
             "the count must be named: {text}"
         );
         assert!(
-            text.contains("terminally FAIL") && text.contains("version fence mismatch"),
-            "the consequence and its mechanism must be named: {text}"
+            text.contains("resume under the NEW config"),
+            "the consequence must be named: {text}"
         );
         assert!(
-            text.contains("cannot be resumed"),
-            "the unrecoverability must be explicit: {text}"
+            !text.contains("FAIL") && !text.contains("cannot be resumed"),
+            "since gateway v0.16.0 a push no longer kills a paused run: {text}"
         );
     }
 

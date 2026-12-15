@@ -867,9 +867,9 @@ async fn settle_converts_the_reservation_to_spend_and_a_terminal_settle_releases
     o.drop_all().await;
 }
 
-/// AG-8 #137: a run a person rejected at a gate is over. Its charge closes like any other
-/// terminal run's — the unspent reservation goes back to every charged node — and it is
-/// counted among the terminal runs an open charge still holds.
+/// AG-8 #137: a run the engine rejected (refused at the version fence) is over. Its charge
+/// closes like any other terminal run's — the unspent reservation goes back to every charged
+/// node — and it is counted among the terminal runs an open charge still holds.
 #[cfg_attr(
     not(have_database_url),
     ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
@@ -890,7 +890,7 @@ async fn a_rejected_runs_charge_is_settled_and_its_reservation_released() {
         .unwrap();
     priced_run(&j, run, 3 * DOLLAR, &[DOLLAR]).await;
     sched
-        .record_terminal(run, RunStatus::Rejected, Some("declined"))
+        .record_terminal(run, RunStatus::Rejected, Some("version fence mismatch"))
         .await
         .unwrap();
 

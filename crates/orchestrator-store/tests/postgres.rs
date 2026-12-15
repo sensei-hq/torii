@@ -1208,8 +1208,8 @@ async fn a_pending_run_is_cancellable_and_never_pruned_while_queued() {
     t.drop_tenant().await;
 }
 
-/// AG-8 #137: a run a person turned down is `rejected` — a terminal status of its own, kept
-/// as written and pruned like every other terminal row.
+/// AG-8 #137: a run the engine refused before driving it (the version fence) is `rejected` —
+/// a terminal status of its own, kept as written and pruned like every other terminal row.
 #[cfg_attr(
     not(have_database_url),
     ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
@@ -1221,12 +1221,12 @@ async fn a_rejected_run_reads_back_rejected_and_is_prunable() {
     let s = t.scheduler();
     let r = run();
     s.enqueue(r, &sg(), ts(1_000)).await.unwrap();
-    s.record_terminal(r, RunStatus::Rejected, Some("declined by approver"))
+    s.record_terminal(r, RunStatus::Rejected, Some("version fence mismatch"))
         .await
         .unwrap();
     let st = s.status(r).await.unwrap().unwrap();
     assert_eq!(st.status, RunStatus::Rejected);
-    assert_eq!(st.reason.as_deref(), Some("declined by approver"));
+    assert_eq!(st.reason.as_deref(), Some("version fence mismatch"));
     s.cancel(r).await.unwrap();
     assert_eq!(
         s.status(r).await.unwrap().unwrap().status,

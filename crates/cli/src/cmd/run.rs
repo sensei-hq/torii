@@ -4345,7 +4345,10 @@ pub(crate) mod tests {
         let gate = Graph {
             nodes: vec![orchestrator_core::Node {
                 id: NodeId("gate".into()),
-                kind: orchestrator_core::NodeKind::AwaitSignal { timeout: None },
+                kind: orchestrator_core::NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: None,
+                },
                 deps: vec![],
             }],
         };

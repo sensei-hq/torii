@@ -299,7 +299,10 @@ async fn a_run_submitted_on_postgres_pauses_is_signalled_and_a_worker_completes_
     let g = Graph {
         nodes: vec![Node {
             id: NodeId("gate".into()),
-            kind: NodeKind::AwaitSignal { timeout: None },
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+            },
             deps: vec![],
         }],
     };
@@ -538,7 +541,10 @@ async fn run_results_returns_a_completed_runs_outputs_incl_a_cas_ref_and_another
         nodes: vec![
             Node {
                 id: NodeId("gate".into()),
-                kind: NodeKind::AwaitSignal { timeout: None },
+                kind: NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: None,
+                },
                 deps: vec![],
             },
             Node {
@@ -924,7 +930,10 @@ async fn a_long_running_worker_serve_follows_a_config_push_without_restarting() 
     let g = Graph {
         nodes: vec![Node {
             id: NodeId("gate".into()),
-            kind: NodeKind::AwaitSignal { timeout: None },
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+            },
             deps: vec![],
         }],
     };
@@ -990,7 +999,10 @@ fn signal_graph(dir: &std::path::Path) -> std::path::PathBuf {
     let g = Graph {
         nodes: vec![Node {
             id: NodeId("gate".into()),
-            kind: NodeKind::AwaitSignal { timeout: None },
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+            },
             deps: vec![],
         }],
     };

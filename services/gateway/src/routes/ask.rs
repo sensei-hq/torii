@@ -253,6 +253,11 @@ pub async fn ask(
             max_tokens: Some(max_tokens),
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -262,6 +267,8 @@ pub async fn ask(
         credentials: Default::default(),
         // SP-ROUTE-1: default strategy; Ask does not expose per-request routing knobs.
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
     inject_tenant_credentials(&state, Some(tenant), &mut ireq).await;
 

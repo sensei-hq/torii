@@ -76,6 +76,12 @@ pub async fn infer(
             max_tokens: args.max_tokens.or(Some(1024)),
             temperature: None,
             tools: Vec::new(),
+            // gateway v0.15.0 (gh#97): no output constraint, tool forcing or sampling overrides.
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         // MIG-3 (v0.4.6): AUTH/panel/consensus addressing — unused on the local plane.
@@ -88,6 +94,10 @@ pub async fn infer(
         // models take no per-call provider credentials.
         allow_fallback: true,
         credentials: Default::default(),
+        // gateway v0.15.0: the engine generates the correlation id; the router's own
+        // timeout (120s, `baseline_local_config`) bounds the call.
+        correlation_id: None,
+        timeout_ms: None,
     };
 
     let start = std::time::Instant::now();
@@ -161,6 +171,11 @@ mod tests {
                 max_tokens: Some(64),
                 temperature: None,
                 tools: Vec::new(),
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             // MIG-3 (v0.4.6): AUTH/panel/consensus addressing — unused on the local plane.
@@ -170,6 +185,8 @@ mod tests {
             // gateway v0.5.0 added these to `InferenceRequest`; mirror the non-test path.
             allow_fallback: true,
             credentials: Default::default(),
+            correlation_id: None,
+            timeout_ms: None,
         };
 
         let res = gw.execute(&req).await.expect("infer ok");

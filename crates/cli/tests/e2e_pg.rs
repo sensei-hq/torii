@@ -217,7 +217,7 @@ fn signal_graph(marker: &str, timeout: Option<Duration>) -> Graph {
             model(&n1, vec![]),
             Node {
                 id: gate.clone(),
-                kind: NodeKind::AwaitSignal { timeout },
+                kind: NodeKind::AwaitSignal { timeout, key: None },
                 deps: vec![orchestrator_core::Dep::hard(n1.0.clone())],
             },
             model(&n2, vec![orchestrator_core::Dep::hard(gate.0.clone())]),
@@ -328,6 +328,7 @@ fn reviewer(timeout: Option<Duration>) -> orchestrator_core::AgentDefinition {
         confirm_tools: vec![],
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: None,
     }
 }
 
@@ -484,6 +485,8 @@ fn human_loop_gate_graph(marker: &str) -> Graph {
                         ],
                     },
                     max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
                 deps: vec![orchestrator_core::Dep::hard(n1.0.clone())],
             },
@@ -1452,6 +1455,7 @@ impl orchestrator::agent::tools::Tool for DeployTool {
             permissions: Default::default(),
             activation: Default::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
     fn call(
@@ -1481,6 +1485,7 @@ fn deployer_registry() -> Arc<orchestrator_core::Registry> {
         confirm_tools: vec!["deploy".into()],
         confirm_timeout: Some(Duration::hours(1)),
         escalate_to: None,
+        min_output_tokens: None,
     };
     let tool = DeployTool(Default::default());
     Arc::new(

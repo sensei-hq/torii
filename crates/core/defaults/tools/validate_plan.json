@@ -27,5 +27,6 @@
     }
   },
   "activation": "Always",
-  "credentials": []
+  "credentials": [],
+  "llm_retry_on_failure": false
 }

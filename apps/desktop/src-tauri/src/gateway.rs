@@ -30,7 +30,8 @@ use gateway::adapters::AdapterRegistry;
 use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use gateway::types::capability::Capability;
 use gateway::types::config::{
-    ChainEntry, FallbackChainConfig, FallbackTrigger, GatewayConfig, ModelConfig, RouterConfig,
+    ChainEntry, FallbackChainConfig, FallbackTrigger, GatewayConfig, ModelConfig, Plane,
+    RouterConfig,
 };
 use gateway::Gateway;
 
@@ -146,6 +147,7 @@ fn baseline_local_config() -> GatewayConfig {
             url: "embedded://embedded-llama".into(),
             api_key_env: None,
             api_key: None,
+            bearer_token: None,
             enabled: true,
             timeout_ms: Some(120_000),
             headers: HashMap::new(),
@@ -169,6 +171,12 @@ fn baseline_local_config() -> GatewayConfig {
             // SP-CAT: no catalog metadata for an embedded local model — it has no
             // free-tier terms or cost band to declare. None ⇒ the engine derives what it can.
             catalog: None,
+            // The embedded llama.cpp adapter rejects tools, images and schema-constrained
+            // output; declaring that lets the engine skip this model up front rather than
+            // dispatch a request it can only refuse.
+            supports_structured_output: false,
+            supports_tool_calling: false,
+            supports_vision: false,
         },
     );
 
@@ -183,6 +191,8 @@ fn baseline_local_config() -> GatewayConfig {
                 router: Some("embedded-llama".into()),
                 api_model_id: None,
                 priority: 1,
+                // In-process: every attempt on this chain is recorded as on-device.
+                plane: Plane::Local,
             }],
             fallback_triggers: vec![
                 FallbackTrigger::RateLimit,
@@ -220,5 +230,18 @@ mod tests {
             adapters.iter().any(|a| a == "embedded-llama"),
             "expected 'embedded-llama' in registered adapters: {adapters:?}"
         );
+    }
+
+    /// The on-device chain is recorded as `Plane::Local`, and the embedded model declares the
+    /// request shapes llama.cpp cannot serve, so the engine skips it instead of dispatching.
+    #[test]
+    fn the_local_chain_runs_on_the_local_plane_and_declares_its_limits() {
+        let cfg = baseline_local_config();
+        let chain = &cfg.chains["local-chat"];
+        assert!(chain.models.iter().all(|e| e.plane == Plane::Local));
+        let model = &cfg.models["gemma2:2b"];
+        assert!(!model.supports_structured_output);
+        assert!(!model.supports_tool_calling);
+        assert!(!model.supports_vision);
     }
 }

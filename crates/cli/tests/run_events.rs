@@ -19,7 +19,10 @@ async fn a_consumer_that_never_reads_cannot_stall_a_drive() {
             .into_iter()
             .map(|id| Node {
                 id: NodeId(id.into()),
-                kind: NodeKind::AwaitSignal { timeout: None },
+                kind: NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: None,
+                },
                 deps: vec![],
             })
             .collect(),

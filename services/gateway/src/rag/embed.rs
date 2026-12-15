@@ -138,6 +138,8 @@ impl Embedder for EngineEmbedder {
             credentials: HashMap::new(),
             // SP-ROUTE-1: embeddings follow the chain's own order.
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
         let resp = self
             .gw

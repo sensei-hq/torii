@@ -46,7 +46,10 @@ fn fixtures(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, s
     let g = Graph {
         nodes: vec![Node {
             id: NodeId("gate".into()),
-            kind: NodeKind::AwaitSignal { timeout: None },
+            kind: NodeKind::AwaitSignal {
+                timeout: None,
+                key: None,
+            },
             deps: vec![],
         }],
     };

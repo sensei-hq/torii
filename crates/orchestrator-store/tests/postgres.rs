@@ -53,6 +53,7 @@ fn cfg_tool(name: &str) -> ToolSpec {
         permissions: Default::default(),
         activation: Default::default(),
         credentials: Default::default(),
+        llm_retry_on_failure: false,
     }
 }
 
@@ -391,6 +392,7 @@ async fn agents_and_tools_round_trip_through_jsonb_including_nested_fields() {
         confirm_tools: vec![],
         confirm_timeout: None,
         escalate_to: None,
+        min_output_tokens: Some(256),
     };
     let input_schema = serde_json::json!({"type":"object","properties":{"q":{"type":"string"}}});
     let tool = ToolSpec {
@@ -408,6 +410,7 @@ async fn agents_and_tools_round_trip_through_jsonb_including_nested_fields() {
         },
         activation: Default::default(),
         credentials: vec!["api-key".into()],
+        llm_retry_on_failure: true,
     };
     t.config()
         .store_and_bump(&RegistryConfig {
@@ -427,6 +430,7 @@ async fn agents_and_tools_round_trip_through_jsonb_including_nested_fields() {
     assert_eq!(a.tools, vec!["fetch".to_string()]);
     assert_eq!(a.skills, vec!["concise".to_string()]);
     assert_eq!(a.system_prompt, "be careful");
+    assert_eq!(a.min_output_tokens, Some(256));
     let grant = a.grants.get("fetch").expect("grants map entry survives");
     assert_eq!(grant.paths, vec!["/w".to_string()]);
     assert_eq!(
@@ -443,6 +447,7 @@ async fn agents_and_tools_round_trip_through_jsonb_including_nested_fields() {
     assert_eq!(tl.permissions.commands, vec!["ls".to_string()]);
     assert_eq!(tl.effect_class, EffectClass::Observation);
     assert_eq!(tl.ttl_secs, Some(60));
+    assert!(tl.llm_retry_on_failure);
     t.drop_tenant().await;
 }
 
@@ -473,6 +478,7 @@ async fn a_publish_replaces_every_registry_table_not_just_skills() {
             confirm_tools: vec![],
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
         }],
         skills: vec![skill("gone-skill")],
         tools: vec![cfg_tool("gone-tool")],

@@ -231,6 +231,7 @@ pub fn render_agent(a: &AgentDefinition) -> Result<String, PullError> {
         confirm_tools,
         confirm_timeout,
         escalate_to,
+        min_output_tokens: _,
     } = a;
     let what = format!("agent {name:?}");
     single_line(&what, "name", [name.as_str()])?;
@@ -320,6 +321,7 @@ pub fn render_skill(s: &SkillDef) -> Result<String, PullError> {
             single_line(&what, "activation", kw.iter().map(String::as_str))?;
             fm.list("activate_on", kw);
         }
+        Activation::OnSemantic { .. } => {}
     }
     let md = fm.finish(body);
 
@@ -556,6 +558,7 @@ mod tests {
             confirm_tools: vec![],
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
         }
     }
 
@@ -582,6 +585,7 @@ mod tests {
             },
             activation: Activation::OnKeywords(vec!["ship".into()]),
             credentials: vec!["github".into()],
+            llm_retry_on_failure: false,
         }
     }
 
@@ -606,6 +610,7 @@ mod tests {
             confirm_tools: vec!["deploy".into()],
             confirm_timeout: Some(chrono::Duration::hours(2)),
             escalate_to: None,
+            min_output_tokens: None,
         }
     }
 

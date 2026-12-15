@@ -194,6 +194,7 @@ mod tests {
             confirm_tools: vec![],
             confirm_timeout: None,
             escalate_to: None,
+            min_output_tokens: None,
         }
     }
 
@@ -208,6 +209,7 @@ mod tests {
             permissions: Default::default(),
             activation: Activation::default(),
             credentials: vec![],
+            llm_retry_on_failure: false,
         }
     }
 

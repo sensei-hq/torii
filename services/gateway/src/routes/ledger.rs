@@ -1314,6 +1314,7 @@ mod trace_roundtrip {
             cost: None,
             error: error.map(|e| e.to_string()),
             fallback_triggered,
+            location: None,
         }
     }
 
@@ -1404,6 +1405,7 @@ mod trace_roundtrip {
             actual_cost: None,
             created_at: Utc::now(),
             routing: None,
+            location: None,
         };
         let stored = StoredTrace {
             id: Uuid::new_v4(),

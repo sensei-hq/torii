@@ -84,17 +84,19 @@ fn clamp_limit(limit: Option<i64>) -> i64 {
 /// `unscheduled` for a run whose charge exists before the driver has written a schedule row.
 /// That last one is a real state a charge-only run is in, not an absence to be spelled `null` in
 /// a query string.
-const RUN_STATUS_FILTERS: [&str; 6] = [
+const RUN_STATUS_FILTERS: [&str; 8] = [
+    "pending",
     "waking",
     "paused",
     "completed",
     "failed",
     "cancelled",
+    "rejected",
     "unscheduled",
 ];
 
 /// The filter value that means "no schedule row yet" (see [`RUN_STATUS_FILTERS`]).
-const UNSCHEDULED: &str = RUN_STATUS_FILTERS[5];
+const UNSCHEDULED: &str = RUN_STATUS_FILTERS[7];
 
 /// A validated keyset position: the last row of the previous page, identified the way the ledger
 /// orders rows. Both halves travel together — a timestamp alone cannot say WHICH of the runs
@@ -120,7 +122,8 @@ pub struct RunsQuery {
     /// that row's `run_id`: the cursor's tiebreak half.
     #[serde(default)]
     pub before_id: Option<Uuid>,
-    /// `waking | paused | completed | failed | cancelled | unscheduled`. Omitted = every run.
+    /// `pending | waking | paused | completed | failed | cancelled | rejected | unscheduled`.
+    /// Omitted = every run.
     #[serde(default)]
     pub status: Option<String>,
     /// `true` = only runs with at least one failed CALL. Omitted or `false` = every run.

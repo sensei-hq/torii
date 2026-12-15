@@ -82,7 +82,7 @@ if you `init` again into a scratch directory and compare.
 
 **`--push`** is `config push` of those files, through the same path: checked against torii's
 catalog (on Postgres; memory has none), replace-all (so on a tenant with a registry it REMOVES whatever the defaults lack, and
-asks first), a generation bump that strands paused runs (asks first), `--yes` to skip both
+asks first), a generation bump that moves paused runs onto the new config (asks first), `--yes` to skip both
 prompts, and `no changes` when the tenant already has exactly the defaults.
 
 Nothing per tenant needs seeding in the catalog: the chains the defaults bind are the platform
@@ -160,10 +160,13 @@ absent is removed. It asks for confirmation before removing entities, and before
 generation while runs are paused — `--yes` bypasses both, which is what a CI push needs, since the
 interactive prompt refuses on EOF.
 
-**Any successful push terminally kills every already-journaled paused run of that tenant**, because
-the generation it advances is part of the fence those runs resume against. Other tenants' runs are
-untouched — the generation is per tenant, and only a registry push moves it (a catalog edit does
-not). `torii run list-paused` before pushing.
+**Any successful push changes the config every paused run of that tenant finishes under.** A run
+woken after the push is re-pinned to the new generation: its completed steps are kept, the rest
+run with the pushed agents, tools and skills, and its journal records the switch. Other tenants'
+runs are untouched — the generation is per tenant, and only a registry push moves it (a catalog
+edit does not). `torii run list-paused` before pushing. A changed `TORII_FENCE_VERSION` is a
+different matter: a run paused under another base is refused at its next wake and recorded
+`rejected`.
 
 A worker serves **one tenant** (`TORII_TENANT`): its sweeps claim only that tenant's due runs.
 

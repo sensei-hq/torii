@@ -916,6 +916,9 @@ mod tests {
                 pricing: None,
                 family: None,
                 catalog: None,
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
         let mut chains = HashMap::new();
@@ -929,6 +932,7 @@ mod tests {
                     router: None,
                     api_model_id: None,
                     priority: 0,
+                    plane: Default::default(),
                 }],
                 fallback_triggers: Vec::new(),
             },

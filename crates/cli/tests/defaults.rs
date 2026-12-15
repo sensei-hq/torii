@@ -68,6 +68,7 @@ fn a_shipped_skill_reaches_the_prompt_only_for_a_goal_that_names_it() {
         agent,
         &[],
         "Summarize the attached incident report for the leadership channel",
+        None,
     )
     .expect("assembles");
     assert!(on.contains(body), "matching goal: skill absent\n{on}");
@@ -77,6 +78,7 @@ fn a_shipped_skill_reaches_the_prompt_only_for_a_goal_that_names_it() {
         agent,
         &[],
         "Draft a welcome email for new hires starting on Monday",
+        None,
     )
     .expect("assembles");
     assert!(!off.contains(body), "unrelated goal: skill present\n{off}");

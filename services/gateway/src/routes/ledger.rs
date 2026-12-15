@@ -84,17 +84,19 @@ fn clamp_limit(limit: Option<i64>) -> i64 {
 /// `unscheduled` for a run whose charge exists before the driver has written a schedule row.
 /// That last one is a real state a charge-only run is in, not an absence to be spelled `null` in
 /// a query string.
-const RUN_STATUS_FILTERS: [&str; 6] = [
+const RUN_STATUS_FILTERS: [&str; 8] = [
+    "pending",
     "waking",
     "paused",
     "completed",
     "failed",
     "cancelled",
+    "rejected",
     "unscheduled",
 ];
 
 /// The filter value that means "no schedule row yet" (see [`RUN_STATUS_FILTERS`]).
-const UNSCHEDULED: &str = RUN_STATUS_FILTERS[5];
+const UNSCHEDULED: &str = RUN_STATUS_FILTERS[7];
 
 /// A validated keyset position: the last row of the previous page, identified the way the ledger
 /// orders rows. Both halves travel together — a timestamp alone cannot say WHICH of the runs
@@ -120,7 +122,8 @@ pub struct RunsQuery {
     /// that row's `run_id`: the cursor's tiebreak half.
     #[serde(default)]
     pub before_id: Option<Uuid>,
-    /// `waking | paused | completed | failed | cancelled | unscheduled`. Omitted = every run.
+    /// `pending | waking | paused | completed | failed | cancelled | rejected | unscheduled`.
+    /// Omitted = every run.
     #[serde(default)]
     pub status: Option<String>,
     /// `true` = only runs with at least one failed CALL. Omitted or `false` = every run.
@@ -1314,6 +1317,7 @@ mod trace_roundtrip {
             cost: None,
             error: error.map(|e| e.to_string()),
             fallback_triggered,
+            location: None,
         }
     }
 
@@ -1404,6 +1408,7 @@ mod trace_roundtrip {
             actual_cost: None,
             created_at: Utc::now(),
             routing: None,
+            location: None,
         };
         let stored = StoredTrace {
             id: Uuid::new_v4(),
@@ -2016,6 +2021,11 @@ mod run_detail_read {
             q(None, None, Some("unscheduled")).status().unwrap(),
             Some("unscheduled")
         );
+        // Every lifecycle value the scheduler can write is a filter — a run that is queued or
+        // was rejected has to be findable.
+        for status in ["pending", "rejected"] {
+            assert_eq!(q(None, None, Some(status)).status().unwrap(), Some(status));
+        }
         let why = q(None, None, Some("nope"))
             .status()
             .expect_err("an unknown status is refused");

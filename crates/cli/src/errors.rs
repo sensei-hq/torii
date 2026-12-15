@@ -40,8 +40,10 @@ impl From<OrchestratorError> for CliError {
     fn from(e: OrchestratorError) -> Self {
         let message = match &e {
             OrchestratorError::VersionFenceMismatch { recorded, current } => format!(
-                "this run's config generation drifted: recorded {recorded}, current {current}.\n\
-                 The run cannot resume under different config. Check `torii config version`."
+                "this run's fence version does not match: recorded {recorded}, current {current}.\n\
+                 A moved config generation alone is re-pinned; this is a different base \
+                 (TORII_FENCE_VERSION), so the run cannot resume here. Check it, and \
+                 `torii config version`."
             ),
             OrchestratorError::Journal(JournalError::IncompatibleFormat { .. }) => format!(
                 "{e}.\n\

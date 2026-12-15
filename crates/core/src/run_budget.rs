@@ -637,7 +637,9 @@ impl RunCharges {
         // holds the run's lock, which is held across the journal read below so none can start.
         let mut drive_lock = None;
         let terminal = match schedule.as_ref() {
-            Some((s, _, _, _)) if matches!(s.as_str(), "completed" | "failed") => true,
+            // `rejected` (the engine refused the wake at the version fence) is final as
+            // written, exactly like `completed` and `failed`: nothing drives the run after it.
+            Some((s, _, _, _)) if matches!(s.as_str(), "completed" | "failed" | "rejected") => true,
             Some((s, _, claimed, abandoned)) if s == "cancelled" => {
                 if !claimed {
                     true
@@ -795,7 +797,7 @@ impl RunCharges {
         let n: i64 = sqlx::query_scalar(
             "select count(*) from runs.scheduled_runs sr \
                join runs.run_charges c on c.tenant_id = sr.tenant_id and c.run_id = sr.run_id \
-              where sr.tenant_id = $1 and sr.status in ('completed', 'failed', 'cancelled') \
+              where sr.tenant_id = $1 and sr.status in ('completed', 'failed', 'cancelled', 'rejected') \
                 and sr.updated_at < $2 and not c.settled",
         )
         .bind(self.tenant)

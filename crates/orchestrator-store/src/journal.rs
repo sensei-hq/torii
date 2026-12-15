@@ -70,6 +70,9 @@ impl PgJournal {
 #[async_trait::async_trait]
 impl ExecutionJournal for PgJournal {
     async fn append(&self, run: RunId, event: JournalEvent) -> Result<Seq, JournalError> {
+        // AG-8 #138: the durable-write caps come first — an over-cap signal payload is refused
+        // before anything (the event, or the run's format row) is written.
+        event.check_caps(run)?;
         let ev = serde_json::to_value(&event).map_err(ser_err)?;
         // Stamp the format version once per run (on the first RunStarted); idempotent.
         if matches!(event, JournalEvent::RunStarted { .. }) {
@@ -167,6 +170,7 @@ impl ExecutionJournal for PgJournal {
         remove_seqs: &[Seq],
         add: JournalEvent,
     ) -> Result<(), JournalError> {
+        add.check_caps(run)?;
         let ev = serde_json::to_value(&add).map_err(ser_err)?;
         let removes: Vec<i64> = remove_seqs.iter().map(|s| *s as i64).collect();
         // One transaction: drop the compacted events, then append the manifest (a fresh,

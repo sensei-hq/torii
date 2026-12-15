@@ -1758,7 +1758,10 @@ mod tests {
         let graph = orchestrator_core::Graph {
             nodes: vec![orchestrator_core::Node {
                 id: orchestrator_core::NodeId("gate".into()),
-                kind: orchestrator_core::NodeKind::AwaitSignal { timeout: None },
+                kind: orchestrator_core::NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: None,
+                },
                 deps: vec![],
             }],
         };
@@ -2214,7 +2217,10 @@ mod tests {
         orchestrator_core::Graph {
             nodes: vec![orchestrator_core::Node {
                 id: orchestrator_core::NodeId("gate".into()),
-                kind: orchestrator_core::NodeKind::AwaitSignal { timeout: None },
+                kind: orchestrator_core::NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: None,
+                },
                 deps: vec![],
             }],
         }
@@ -2685,6 +2691,7 @@ mod tests {
                 confirm_tools: vec![],
                 confirm_timeout: None,
                 escalate_to: None,
+                min_output_tokens: None,
             }],
             ..Default::default()
         }

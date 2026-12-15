@@ -933,7 +933,7 @@ async fn dispatch(cli: Cli) -> Result<Outcome, CliError> {
                     };
                     // The scheduler store rides the same pool `light` already opened —
                     // `push` reads it to disclose how much paused work a generation
-                    // bump would strand.
+                    // bump would move onto the new config.
                     cmd::config::push(
                         d.config_source.as_ref(),
                         d.scheduler_store.as_ref(),

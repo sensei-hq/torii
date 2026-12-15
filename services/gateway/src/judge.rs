@@ -101,6 +101,11 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
             max_tokens: Some(512),
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         auth: None,
@@ -114,6 +119,8 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
         // SP-ROUTE-1: no per-request routing preferences — the `judge` chain's own
         // order is the policy. None ⇒ the engine's default strategy.
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
 
     let start = std::time::Instant::now();

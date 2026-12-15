@@ -134,6 +134,8 @@ pub(crate) fn build_routers(rows: &[RouterRow]) -> HashMap<String, RouterConfig>
                     api_key_env: r.api_key_env_var.clone(),
                     // Literal key is resolved from secrets at request time (Task 5).
                     api_key: None,
+                    // An OAuth bearer, like the key, arrives per request (`credentials`).
+                    bearer_token: None,
                     enabled: r.is_active,
                     // catalog.routers has no config jsonb; timeout deferred to Task 5.
                     timeout_ms: None,
@@ -181,6 +183,8 @@ pub(crate) fn build_models(rows: &[ModelRow]) -> HashMap<String, ModelConfig> {
                     input_per_1k: m.cost_input_per_1k,
                     output_per_1k: m.cost_output_per_1k,
                     per_request: m.cost_per_request,
+                    // catalog.model_endpoints carries no cached-input rate yet.
+                    cached_input_per_1k: None,
                 }),
                 // MIG-2 (v0.4.6): model lineage for panel `distinct_by: family`.
                 // None ⇒ the model id is its own family (fine until panels are used).
@@ -188,6 +192,11 @@ pub(crate) fn build_models(rows: &[ModelRow]) -> HashMap<String, ModelConfig> {
                 // Upstream (sensei-kernel 0.5.x) optional catalog metadata — the DB
                 // catalog tables don't carry free-tier/auth-type yet, so None.
                 catalog: None,
+                // The catalog does not record these per model yet; `true` is the kernel's own
+                // default (unknown ⇒ admit, the adapter still refuses what it cannot serve).
+                supports_structured_output: true,
+                supports_tool_calling: true,
+                supports_vision: true,
             },
         );
     }
@@ -221,6 +230,7 @@ pub(crate) fn build_chains(
                 router: Some(cm.router_name.clone()),
                 api_model_id: cm.router_model_id.clone(),
                 priority: cm.sequence_order.clamp(0, u8::MAX as i32) as u8,
+                plane: Default::default(),
             })
             .collect();
         if entries.is_empty() {

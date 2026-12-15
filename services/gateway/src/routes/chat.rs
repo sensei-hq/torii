@@ -152,6 +152,11 @@ fn build_inference_request(
             max_tokens: req.max_tokens.or(Some(1024)),
             temperature: None,
             tools: Vec::new(),
+            response_format: None,
+            tool_choice: None,
+            top_p: None,
+            stop: Vec::new(),
+            seed: None,
         },
         budget: None,
         // MIG-2 (v0.4.6): AUTH context + panel/consensus addressing. None ⇒ no
@@ -168,6 +173,8 @@ fn build_inference_request(
         // SP-ROUTE-1: per-request routing preferences are not yet surfaced on /v1/chat.
         // None ⇒ the default strategy, byte-identical to pre-slice behaviour.
         routing: None,
+        correlation_id: None,
+        timeout_ms: None,
     };
     (ireq, redactions)
 }
@@ -392,6 +399,7 @@ pub(crate) fn build_trace(
         // it, leaving the trace looking complete while the explanation is gone.
         routing: resp.routing.clone(),
         created_at: recorded_at,
+        location: None,
     };
     StoredTrace {
         id: Uuid::new_v4(),
@@ -1014,6 +1022,11 @@ impl ModelTurn for GatewayModelTurn<'_> {
                 max_tokens: Some(self.max_tokens),
                 temperature: None,
                 tools: tool_defs,
+                response_format: None,
+                tool_choice: None,
+                top_p: None,
+                stop: Vec::new(),
+                seed: None,
             },
             budget: None,
             auth: None,
@@ -1023,6 +1036,8 @@ impl ModelTurn for GatewayModelTurn<'_> {
             credentials: Default::default(),
             // SP-ROUTE-1: agentic tool-loop turns inherit the chain's order.
             routing: None,
+            correlation_id: None,
+            timeout_ms: None,
         };
         inject_tenant_credentials(self.state, Some(self.tenant), &mut ireq).await;
 
@@ -1191,6 +1206,7 @@ mod tests {
                 cost: None,
                 error: error.map(|e| e.to_string()),
                 fallback_triggered,
+                location: None,
             }
         }
 

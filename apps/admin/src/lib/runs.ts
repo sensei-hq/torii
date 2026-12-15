@@ -8,8 +8,10 @@ import type { RunCursor, RunDetail, RunsResponse } from './api'
 export type RunTone = 'accent' | 'success' | 'warning' | 'danger' | 'mute'
 
 /**
- * Lifecycle tone for `runs.run_status`. Only `failed` is an alarm: `paused` is a timer, and
- * `cancelled` is a decision someone made, not an error. A null status (no schedule row) is
+ * Lifecycle tone for `runs.run_status`. Only `failed` is an alarm: `paused` is a timer,
+ * `pending` is a run queued for its first drive, and `cancelled` is a decision someone made,
+ * not an error. `rejected` is the engine refusing to resume a run whose fence version changed:
+ * worth a look, but the run did not break. A null status (no schedule row) is
  * mute — a charge is legible before the driver writes the schedule, so absence is not failure.
  */
 export function statusTone(status: string | null): RunTone {
@@ -19,9 +21,11 @@ export function statusTone(status: string | null): RunTone {
 		case 'waking':
 			return 'accent'
 		case 'paused':
+		case 'rejected':
 			return 'warning'
 		case 'failed':
 			return 'danger'
+		case 'pending':
 		case 'cancelled':
 			return 'mute'
 		default:
@@ -38,11 +42,13 @@ function humanize(s: string): string {
 export function statusLabel(status: string | null): string {
 	if (!status) return 'No schedule'
 	const known: Record<string, string> = {
+		pending: 'Queued',
 		waking: 'Waking',
 		paused: 'Paused',
 		completed: 'Completed',
 		failed: 'Failed',
-		cancelled: 'Cancelled'
+		cancelled: 'Cancelled',
+		rejected: 'Rejected'
 	}
 	return known[status] ?? humanize(status)
 }
@@ -87,11 +93,13 @@ export function bookingPending(run: RunDetail): boolean {
  * else with a 400, so the two have to agree about what exists.
  */
 export const RUN_STATUS_FILTERS = [
+	'pending',
 	'waking',
 	'paused',
 	'completed',
 	'failed',
 	'cancelled',
+	'rejected',
 	'unscheduled'
 ] as const
 

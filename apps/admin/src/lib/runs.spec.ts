@@ -36,6 +36,18 @@ test('statusTone: only failed is an alarm; paused/cancelled are not errors', () 
 	expect(statusTone('cancelled')).toBe('mute')
 })
 
+test('a queued or rejected run has a filter, a label and a calm tone', () => {
+	// the gateway rejects a filter it does not list, so the two lists have to agree
+	expect(RUN_STATUS_FILTERS).toContain('pending')
+	expect(RUN_STATUS_FILTERS).toContain('rejected')
+	expect(statusLabel('pending')).toBe('Queued')
+	expect(statusLabel('rejected')).toBe('Rejected')
+	// queued is just waiting; rejected means the engine refused to run it (its config
+	// moved under it) — something to look at, but not a run that broke
+	expect(statusTone('pending')).toBe('mute')
+	expect(statusTone('rejected')).toBe('warning')
+})
+
 test('statusTone: a missing or unknown status is mute, never a fabricated failure', () => {
 	// a charge is legible before the driver writes a schedule row
 	expect(statusTone(null)).toBe('mute')

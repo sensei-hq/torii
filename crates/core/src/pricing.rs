@@ -218,6 +218,7 @@ mod tests {
                 input_per_1k: p,
                 output_per_1k: p,
                 per_request: None,
+                cached_input_per_1k: None,
             });
             m
         })
@@ -428,6 +429,8 @@ mod tests {
                         stop_when: orchestrator_core::LoopGate::TextContains("done".into()),
                     },
                     max_iters: 3,
+                    budget_micro_usd: None,
+                    synthesis_reserve_micro_usd: None,
                 },
             )],
         };

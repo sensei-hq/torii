@@ -213,9 +213,11 @@ bump: ## Bump VERSION + all package.json / Cargo.toml / tauri.conf in lockstep, 
 # would force a full recompile every time). `bump` is the release boundary, where the
 # artifacts have served their purpose — the same place dbd reclaims.
 define RECLAIM
-	before=$$(du -sk target 2>/dev/null | awk '{print $$1}'); before=$${before:-0}; \
+	before=$$(du -sk target/ 2>/dev/null | awk '{print $$1}'); before=$${before:-0}; \
 	echo "Reclaiming disk: removing Rust build artifacts..."; \
-	if cargo clean; then \
+	d=$$(readlink target 2>/dev/null); \
+	if cargo clean $${d:+--target-dir "$$d"}; then \
+	  [ -z "$$d" ] || mkdir -p "$$d"; \
 	  freed=$$(( before / 1024 )); \
 	  echo "target/ cleaned — $${freed} MB reclaimed; the next build recompiles against the current lockfile."; \
 	else \
@@ -224,10 +226,17 @@ define RECLAIM
 	fi
 endef
 
+# target/ may be a symlink to a separate build volume. Plain `cargo clean` deletes
+# the link, leaving the folder it names full and sending the next build back to the
+# main disk, so clean that folder instead, then put it back empty (cargo removes it,
+# and a build through a dangling link fails). A linked folder cargo never built
+# into has no CACHEDIR.TAG: nothing to clean, and cargo refuses it.
 clean: ## Reclaim disk: remove Cargo target/, .svelte-kit, build dirs, Playwright artefacts
-	@before=$$(du -sk target 2>/dev/null | awk '{print $$1}'); before=$${before:-0}; \
+	@before=$$(du -sk target/ 2>/dev/null | awk '{print $$1}'); before=$${before:-0}; \
 	 echo "Cleaning Cargo target/ (root workspace)..."; \
-	 cargo clean; \
+	 d=$$(readlink target 2>/dev/null); \
+	 if [ -n "$$d" ] && [ ! -f "$$d/CACHEDIR.TAG" ]; then :; \
+	 else cargo clean $${d:+--target-dir "$$d"} && { [ -z "$$d" ] || mkdir -p "$$d"; }; fi; \
 	 echo "Cleaning SvelteKit build artefacts..."; \
 	 rm -rf apps/*/.svelte-kit apps/*/build build dist; \
 	 echo "Pruning Playwright test artefacts..."; \

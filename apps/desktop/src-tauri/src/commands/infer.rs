@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use gateway::types::capability::Capability;
-use gateway::types::request::{InferenceRequest, Message, MessageRole, Payload};
-use gateway::Gateway;
+use gateway::types::request::{InferenceRequest, InferenceResponse, Message, MessageRole, Payload};
+use gateway::{Gateway, GatewayError};
 
 // ── Serde contract types (match the frontend's InferResult / ModelInfo) ──────
 
@@ -66,10 +66,10 @@ pub async fn infer(
     let model = args
         .model
         .unwrap_or_else(crate::commands::models::read_default);
-    let req = local_chat_request(messages, model, args.system, args.max_tokens);
-
     let start = std::time::Instant::now();
-    let response = state.execute(&req).await.map_err(|e| e.to_string())?;
+    let response = local_chat_turn(&state, messages, model, args.system, args.max_tokens)
+        .await
+        .map_err(|e| e.to_string())?;
     let duration_ms = start.elapsed().as_millis() as u64;
 
     Ok(InferResult {
@@ -79,6 +79,18 @@ pub async fn infer(
         cost_usd: 0.0,
         duration_ms,
     })
+}
+
+/// Run one local chat turn on `model` through the embedded engine.
+async fn local_chat_turn(
+    gw: &Gateway,
+    messages: Vec<Message>,
+    model: String,
+    system: Option<String>,
+    max_tokens: Option<u32>,
+) -> Result<InferenceResponse, GatewayError> {
+    let req = local_chat_request(messages, model, system, max_tokens);
+    gw.execute(&req).await
 }
 
 /// The engine request for one local chat turn on `model`.
@@ -201,6 +213,27 @@ mod tests {
         assert!(
             !matches!(err, GatewayError::InvalidRequest { .. }),
             "the engine refused the request itself: {err}"
+        );
+    }
+
+    /// Any model the user has installed — not only the baseline `gemma2:2b` — must reach the
+    /// adapter: a direct call needs the model in the engine config (gateway v0.17.0 refuses
+    /// it at selection with `ModelNotFound` otherwise), and v0.16's `local-chat` walk sent any
+    /// model id to the same adapter. With no adapter registered the turn still fails, but
+    /// for want of an adapter, never because the model is unknown.
+    #[tokio::test]
+    async fn a_chat_turn_on_a_non_baseline_local_model_gets_past_selection() {
+        let gw = Gateway::new(
+            crate::gateway::baseline_local_config(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        let err = super::local_chat_turn(&gw, hello(), "llama3.2:3b".into(), None, Some(8))
+            .await
+            .expect_err("no adapter is registered, so the turn cannot be served");
+        assert!(
+            matches!(err, GatewayError::AllAttemptsFailed { .. }),
+            "the turn failed before reaching the adapter: {err:?}"
         );
     }
 

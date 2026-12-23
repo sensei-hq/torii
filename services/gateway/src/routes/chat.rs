@@ -1343,6 +1343,106 @@ mod tests {
         assert!(check_addressing(&req_with("hi")).is_ok());
     }
 
+    /// A state whose pool reaches no database: every query fails, so a hold can never be taken,
+    /// and any fail-closed DB step (model enablement, the budget reserve) answers 500. A 400 from
+    /// a handler on this state therefore proves the addressing check ran before all of them.
+    fn unreachable_db_state() -> SharedState {
+        use gateway::adapters::AdapterRegistry;
+        use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+        use std::sync::Arc;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgresql://postgres:postgres@127.0.0.1:1/postgres")
+            .expect("a lazy pool never connects up front");
+        let gateway = Arc::new(gateway::Gateway::new(
+            Default::default(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        ));
+        let embedder: Arc<dyn crate::rag::embed::Embedder> = Arc::new(
+            crate::rag::embed::EngineEmbedder::new(gateway.clone(), "embedding".into()),
+        );
+        let object_store: Arc<dyn crate::rag::storage::ObjectStore> = Arc::new(
+            crate::rag::storage::SupabaseStorage::new("http://127.0.0.1:1", "", "documents"),
+        );
+        let ingestor = Arc::new(crate::rag::ingest::Ingestor {
+            pool: pool.clone(),
+            store: crate::rag::store::DocStore::new(pool.clone()),
+            storage: object_store.clone(),
+            parser: Arc::new(crate::rag::parse::DefaultParser),
+            chunker: Arc::new(crate::rag::chunk::StructuralChunker),
+            embedder: embedder.clone(),
+            redactor: crate::redact::Redactor,
+            embed_model: "mxbai-embed-large".into(),
+        });
+        let retriever: Arc<dyn crate::rag::retrieve::RetrievalEngine> = Arc::new(
+            crate::rag::retrieve::HybridRetriever::new(pool.clone(), embedder),
+        );
+        Arc::new(crate::state::AppState {
+            pool,
+            gateway,
+            jwks: tokio::sync::RwLock::new(jsonwebtoken::jwk::JwkSet { keys: Vec::new() }),
+            tenant_keys: crate::state::TenantKeyCache::new(None),
+            object_store,
+            ingestor,
+            retriever,
+        })
+    }
+
+    fn tenant_claims() -> Claims {
+        Claims {
+            sub: Uuid::new_v4().to_string(),
+            tenant_id: Some(Uuid::new_v4()),
+            role_ids: Vec::new(),
+            claims_version: 0,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        }
+    }
+
+    fn chain_and_model() -> ChatRequest {
+        let mut req = req_with("hi");
+        req.chain = Some("chat".into());
+        req.model = Some("claude-sonnet-4-5".into());
+        req
+    }
+
+    // The addressing refusal is wired into /v1/chat ahead of everything that touches the
+    // database: governance, the budget reserve and the engine. Deleting the call, or moving it
+    // below any of them, turns this 400 into a 500 (the unreachable DB fails closed).
+    #[tokio::test]
+    async fn post_chat_refuses_chain_and_model_before_any_budget_hold() {
+        let err = post_chat(
+            Extension(tenant_claims()),
+            State(unreachable_db_state()),
+            Json(chain_and_model()),
+        )
+        .await
+        .expect_err("chain + model must be refused");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{}", err.1);
+        assert!(err.1.contains("either `chain` or `model`"), "{}", err.1);
+    }
+
+    // The same for /v1/chat/stream: a synchronous 400, the stream never opened, no hold taken.
+    #[tokio::test]
+    async fn post_chat_stream_refuses_chain_and_model_before_any_budget_hold() {
+        let res = post_chat_stream(
+            Extension(tenant_claims()),
+            State(unreachable_db_state()),
+            Json(chain_and_model()),
+        )
+        .await;
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .expect("an error body");
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("either `chain` or `model`"), "{body}");
+    }
+
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from
     // input (redaction count > 0); off → content egresses verbatim (count == 0).
     #[test]

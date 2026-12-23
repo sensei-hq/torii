@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::state::SharedState;
 
-/// How often the background sweep rolls over budget periods that have ended.
+/// How often the background sweep rolls over budget periods that have ended and expires lapsed holds.
 const PERIOD_SWEEP_TICK: Duration = Duration::from_secs(60);
 
 /// Conservative worst-case USD per output token for the pre-call reserve. Set above
@@ -83,25 +83,74 @@ pub async fn resolve_node(pool: &PgPool, tenant: Uuid, subject: Uuid) -> Result<
 
 /// A reserved budget hold. Settle it exactly once: [`Hold::commit`] with the actual spend, or
 /// [`Hold::release`] when the call failed.
+///
+/// Settling does not depend on the request that took the hold running to the end: a settle runs on
+/// a task of its own (it completes even if the awaiting handler is cancelled), and a hold dropped
+/// unsettled — the client went away, an early return, a panic — is released from `Drop`. A hold
+/// that still never settles (the process stopped) lapses at its expiry and is freed by the next
+/// reserve on its path or the background sweep.
 #[must_use = "a hold must be committed or released"]
 pub struct Hold {
     pool: PgPool,
     tenant: Uuid,
     id: Uuid,
+    settled: bool,
 }
 
 impl Hold {
     /// Commit the hold and record the actual spend on the node path (releases the surplus).
-    pub async fn commit(self, actual: f64) -> Result<(), sqlx::Error> {
-        with_retry(|| commit(&self.pool, self.tenant, self.id, actual)).await
+    /// Transient database failures are retried; `budget_commit` acts at most once per hold, so a
+    /// retry after an attempt whose reply was lost never charges twice.
+    pub async fn commit(mut self, actual: f64) -> Result<(), sqlx::Error> {
+        self.settled = true;
+        let (pool, tenant, id) = (self.pool.clone(), self.tenant, self.id);
+        let res =
+            settle(async move { with_retry(|| commit(&pool, tenant, id, actual)).await }).await;
+        if let Err(e) = &res {
+            // The hold stays active and lapses at its expiry, which frees its reserve.
+            tracing::error!(hold = %id, "budgets: commit failed after retries, spend not recorded: {e}");
+        }
+        res
     }
 
     /// Release the hold without spending — frees the reserved headroom.
-    pub async fn release(self) {
-        if let Err(e) = release(&self.pool, self.tenant, self.id).await {
-            tracing::warn!(hold = %self.id, "budgets: release failed: {e}");
+    pub async fn release(mut self) {
+        self.settled = true;
+        let (pool, tenant, id) = (self.pool.clone(), self.tenant, self.id);
+        if let Err(e) = settle(async move { with_retry(|| release(&pool, tenant, id)).await }).await
+        {
+            tracing::warn!(hold = %id, "budgets: release failed (the hold lapses at its expiry): {e}");
         }
     }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        // Dropped unsettled: release on a task of its own. With no runtime left (shutdown) the
+        // hold lapses at its expiry instead.
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (pool, tenant, id) = (self.pool.clone(), self.tenant, self.id);
+        rt.spawn(async move {
+            if let Err(e) = with_retry(|| release(&pool, tenant, id)).await {
+                tracing::warn!(hold = %id, "budgets: release of an unsettled hold failed (it lapses at its expiry): {e}");
+            }
+        });
+    }
+}
+
+/// Run a settle on a task of its own and wait for it, so cancelling the waiter cannot cut it short.
+async fn settle<F>(fut: F) -> Result<(), sqlx::Error>
+where
+    F: std::future::Future<Output = Result<(), sqlx::Error>> + Send + 'static,
+{
+    tokio::spawn(fut)
+        .await
+        .unwrap_or_else(|e| Err(sqlx::Error::Protocol(format!("budget settle task: {e}"))))
 }
 
 /// Hard reserve `amount` against `node`'s ancestor path. Maps the DB
@@ -126,6 +175,7 @@ pub async fn reserve(
             pool: pool.clone(),
             tenant,
             id,
+            settled: false,
         }),
         Err(e) => {
             // 23514 = check_violation — raised by budget_reserve over a hard cap.
@@ -138,12 +188,25 @@ pub async fn reserve(
     }
 }
 
-/// How many times a settle is attempted.
-const SETTLE_ATTEMPTS: u32 = 1;
+/// How many times a settle is attempted (with a doubling backoff from [`SETTLE_BACKOFF`]).
+const SETTLE_ATTEMPTS: u32 = 4;
+const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
 
-/// Whether a failed settle may succeed if tried again.
-fn is_transient(_e: &sqlx::Error) -> bool {
-    false
+/// Whether a failed settle may succeed if tried again: a dropped connection, an exhausted pool, or a
+/// database error that names a transient condition (serialization failure, deadlock, lock timeout,
+/// connection loss, shutdown/failover, too many connections). Logic errors are final.
+fn is_transient(e: &sqlx::Error) -> bool {
+    match e {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(d) => d.code().is_some_and(|c| {
+            c.starts_with("08")
+                || matches!(
+                    c.as_ref(),
+                    "40001" | "40P01" | "55P03" | "57P01" | "57P02" | "57P03" | "53300"
+                )
+        }),
+        _ => false,
+    }
 }
 
 /// Run a settle, trying again while it fails transiently.
@@ -155,7 +218,11 @@ where
     let mut attempt = 1;
     loop {
         match op().await {
-            Err(e) if attempt < SETTLE_ATTEMPTS && is_transient(&e) => attempt += 1,
+            Err(e) if attempt < SETTLE_ATTEMPTS && is_transient(&e) => {
+                tracing::warn!("budgets: settle attempt {attempt} failed, retrying: {e}");
+                tokio::time::sleep(SETTLE_BACKOFF * 2u32.pow(attempt - 1)).await;
+                attempt += 1;
+            }
             r => return r,
         }
     }
@@ -180,9 +247,12 @@ async fn release(pool: &PgPool, tenant: Uuid, hold: Uuid) -> Result<(), sqlx::Er
     Ok(())
 }
 
-/// Expire every lapsed hold across tenants, freeing its reserve. Returns how many were expired.
-pub async fn expire_lapsed_holds(_pool: &PgPool) -> Result<i32, sqlx::Error> {
-    Ok(0)
+/// Expire every lapsed hold across tenants, freeing its reserve (`public.budget_expire_holds`).
+/// Returns how many were expired.
+pub async fn expire_lapsed_holds(pool: &PgPool) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar("select public.budget_expire_holds(null)")
+        .fetch_one(pool)
+        .await
 }
 
 /// Roll over every budget node, across tenants, whose daily/weekly/monthly period has ended
@@ -193,8 +263,9 @@ pub async fn roll_due_periods(pool: &PgPool) -> Result<i32, sqlx::Error> {
         .await
 }
 
-/// Spawn the background period sweep. Caps never depend on it — reserve and commit roll a node
-/// over themselves before they touch it — it only keeps idle nodes, and what the budget tree and
+/// Spawn the background budget sweep: roll over ended periods and expire lapsed holds. Caps never
+/// depend on it — reserve and commit roll a node over themselves before they touch it, and reserve
+/// frees lapsed holds on its own path — it only keeps idle nodes, and what the budget tree and
 /// analytics read from them, current.
 pub fn spawn_period_sweep(state: SharedState) {
     tokio::spawn(async move {
@@ -209,7 +280,11 @@ pub fn spawn_period_sweep(state: SharedState) {
                 Ok(n) => tracing::info!("budgets: started a new period on {n} node(s)"),
                 Err(e) => tracing::warn!("budgets: period sweep error: {e}"),
             }
-            let _ = expire_lapsed_holds(&state.pool).await;
+            match expire_lapsed_holds(&state.pool).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("budgets: expired {n} lapsed hold(s)"),
+                Err(e) => tracing::warn!("budgets: hold expiry sweep error: {e}"),
+            }
         }
     });
 }

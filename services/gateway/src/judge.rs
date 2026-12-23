@@ -10,6 +10,7 @@
 use gateway::store::{CallStatus, GatewayStore, InferenceCall};
 use gateway::types::{
     capability::Capability,
+    config::FallbackChainConfig,
     request::{InferenceRequest, Message, MessageRole, Payload},
 };
 use uuid::Uuid;
@@ -75,19 +76,17 @@ pub struct JudgeRun {
     pub attempts: u8,
 }
 
-/// Run the judge chain for one question/answer pair (single retry on an empty/unparseable
-/// score — small local models occasionally return an empty completion). Pure scoring: NO
-/// budget, NO persistence — the caller owns those. Returns `None` only if the answer was
-/// empty or the judge produced no response at all.
-pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) -> Option<JudgeRun> {
-    if answer.trim().is_empty() {
-        return None;
-    }
+/// Check the configured judge chain at boot. Not yet implemented: accepts every chain.
+pub fn check_judge_chain(_name: &str, _chain: Option<&FallbackChainConfig>) -> Result<(), String> {
+    Ok(())
+}
 
+/// The judge's inference request for one question/answer pair, on `chain`.
+fn judge_request(_chain: &str, question: &str, answer: &str) -> InferenceRequest {
     // Judge inference on the `judge` chain (local, $0). gemma4 is a REASONING model — it
     // needs enough output budget to finish its chain-of-thought and emit the final score,
     // else `content` comes back empty (ollama puts the CoT in `reasoning`).
-    let ireq = InferenceRequest {
+    InferenceRequest {
         capability: Capability::TextChat,
         model: None,
         router: None,
@@ -129,7 +128,19 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
         session_id: None,
         project_id: None,
         credential_policy: Default::default(),
-    };
+    }
+}
+
+/// Run the judge chain for one question/answer pair (single retry on an empty/unparseable
+/// score — small local models occasionally return an empty completion). Pure scoring: NO
+/// budget, NO persistence — the caller owns those. Returns `None` only if the answer was
+/// empty or the judge produced no response at all.
+pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) -> Option<JudgeRun> {
+    if answer.trim().is_empty() {
+        return None;
+    }
+
+    let ireq = judge_request(&state.judge_chain, question, answer);
 
     let start = std::time::Instant::now();
     let mut cost = 0.0;
@@ -282,5 +293,55 @@ pub async fn judge_response(
             "judge: unparseable score from {:?}",
             run.raw.chars().take(60).collect::<String>()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway::types::config::{ChainEntry, Plane};
+
+    fn chain(id: &str, cap: Capability) -> FallbackChainConfig {
+        FallbackChainConfig {
+            id: id.into(),
+            capability: cap,
+            models: vec![ChainEntry {
+                model: "claude-sonnet-4-5".into(),
+                router: Some("anthropic".into()),
+                api_model_id: None,
+                priority: 1,
+                plane: Plane::Cloud,
+            }],
+            fallback_triggers: Vec::new(),
+        }
+    }
+
+    // The judge chain is operator config (TORII_JUDGE_CHAIN): a name the catalog lacks, or a
+    // chain that is not a chat chain, must be reported at boot, naming the chain.
+    #[test]
+    fn a_missing_judge_chain_is_reported_by_name() {
+        let err = check_judge_chain("judge-hosted", None).unwrap_err();
+        assert!(err.contains("judge-hosted"), "{err}");
+    }
+
+    #[test]
+    fn a_non_chat_judge_chain_is_refused() {
+        let c = chain("embedding", Capability::TextEmbed);
+        let err = check_judge_chain("embedding", Some(&c)).unwrap_err();
+        assert!(err.contains("chat"), "{err}");
+    }
+
+    #[test]
+    fn a_chat_judge_chain_is_ready() {
+        let c = chain("judge", Capability::TextChat);
+        assert!(check_judge_chain("judge", Some(&c)).is_ok());
+    }
+
+    // The judge runs on the configured chain, not a fixed `judge` name.
+    #[test]
+    fn the_judge_runs_on_the_configured_chain() {
+        let req = judge_request("judge-hosted", "q?", "a.");
+        assert_eq!(req.chain.as_deref(), Some("judge-hosted"));
+        assert_eq!(req.capability, Capability::TextChat);
     }
 }

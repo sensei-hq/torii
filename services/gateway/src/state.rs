@@ -53,6 +53,8 @@ pub struct AppState {
     pub ingestor: Arc<crate::rag::ingest::Ingestor>,
     /// C5 RAG · hybrid retrieval engine (dense pgvector + BM25 fused by RRF, isolation in-query).
     pub retriever: Arc<dyn crate::rag::retrieve::RetrievalEngine>,
+    /// C6 · the chain the quality judge runs on (`TORII_JUDGE_CHAIN`, `judge` as the fallback).
+    pub judge_chain: String,
 }
 
 pub type SharedState = Arc<AppState>;

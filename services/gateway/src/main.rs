@@ -180,6 +180,15 @@ async fn main() -> anyhow::Result<()> {
         Err(reason) => tracing::error!("rag: embedding unavailable — {reason}"),
     }
 
+    // C6 judge chain (operator config — `TORII_JUDGE_CHAIN`, `judge` as the fallback), checked
+    // at boot. A chain that fails the check is logged; the judge then fails per call (it is
+    // best-effort and never blocks the judged response).
+    let judge_chain = std::env::var("TORII_JUDGE_CHAIN").unwrap_or_else(|_| "judge".into());
+    match crate::judge::check_judge_chain(&judge_chain, config.chains.get(&judge_chain)) {
+        Ok(()) => tracing::info!("judge: chain '{judge_chain}' ready"),
+        Err(reason) => tracing::error!("judge: unavailable — {reason}"),
+    }
+
     // Build the router_id → env_var_name map before Gateway::new moves config.
     let router_env = keys::router_env_map(&config);
 
@@ -250,6 +259,7 @@ async fn main() -> anyhow::Result<()> {
         object_store,
         ingestor,
         retriever,
+        judge_chain,
     });
 
     // O1: background audit → SIEM streamer (no-op until a `siem` notification_channel exists).

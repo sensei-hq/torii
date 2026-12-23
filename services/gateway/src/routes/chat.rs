@@ -1373,6 +1373,7 @@ mod tests {
             object_store,
             ingestor,
             retriever,
+            judge_chain: "judge".into(),
         })
     }
 

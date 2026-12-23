@@ -1713,6 +1713,73 @@ mod tests {
         assert_credential_service_unavailable(engine_error(&excluded_shortfall(), &creds));
     }
 
+    // A provider connected on another gateway instance is used by the next call on this one:
+    // a tenant with no credentials yet is not remembered as having none.
+    #[tokio::test]
+    #[ignore = "requires a database (DATABASE_URL)"]
+    async fn a_provider_connected_on_another_instance_serves_the_next_call_here() {
+        use base64::Engine;
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect the database");
+        let kek_b64 = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        let cache = || {
+            let kek = vault::EnvKekProvider::from_base64(&kek_b64, vault::Profile::Dev)
+                .expect("a 32-byte KEK");
+            crate::state::TenantKeyCache::new(Some(vault::Vault::new(
+                crate::state::GatewayKek::Env(kek),
+                vault::PostgresVaultStore::new(pool.clone()),
+            )))
+        };
+        let tenant = Uuid::new_v4();
+        sqlx::query(
+            "insert into core.tenants (id, name, slug, modified_by) \
+             values ($1, 'gw-cross-instance', $2, 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("gw-cross-instance-{tenant}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let router: Uuid =
+            sqlx::query_scalar("select id from catalog.routers where name = 'anthropic'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let key = format!("sk-{}", "cross-instance-5a4b3c2d1e");
+
+        let here = unreachable_db_state_with_keys(anthropic_requires_a_credential(), cache());
+        let elsewhere = cache();
+
+        let (mut first, _) = build_inference_request(&req_with("hi"), true, true);
+        inject_tenant_credentials(&here, Some(tenant), &mut first).await;
+        assert!(!first.credentials.contains_key("anthropic"));
+
+        elsewhere
+            .store(tenant, router, Some("byok"), &key, "tester")
+            .await
+            .unwrap();
+
+        let (mut next, _) = build_inference_request(&req_with("hi"), true, true);
+        let creds = inject_tenant_credentials(&here, Some(tenant), &mut next).await;
+        let served_on = next.credentials.get("anthropic").cloned();
+
+        for stmt in [
+            "delete from keyvault.router_credentials where tenant_id = $1",
+            "delete from keyvault.tenant_key_archive where tenant_id = $1",
+            "delete from keyvault.tenant_keys where tenant_id = $1",
+            "delete from core.tenants where id = $1",
+        ] {
+            sqlx::query(stmt).bind(tenant).execute(&pool).await.unwrap();
+        }
+        assert_eq!(served_on, Some(key));
+        assert!(!creds.excluded);
+    }
+
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from
     // input (redaction count > 0); off → content egresses verbatim (count == 0).
     #[test]

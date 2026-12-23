@@ -1436,6 +1436,109 @@ mod tests {
         assert!(body.contains("either `chain` or `model`"), "{body}");
     }
 
+    /// A served response for the charge rule: one successful attempt on `plane`, with the
+    /// engine's attribution for it.
+    fn served(
+        plane: gateway::types::config::Plane,
+        basis: gateway::types::cost::CostBasis,
+        cost: Option<f64>,
+        charged_usd_micros: u64,
+    ) -> InferenceResponse {
+        use gateway::types::cost::{Attribution, Cost};
+        use gateway::types::trace::{Attempt, AttemptStatus, ExecutionLocation};
+        let cost = cost.map(|total| Cost {
+            total_cost: total,
+            ..Cost::zero()
+        });
+        InferenceResponse {
+            decisions: None,
+            routing: None,
+            success: true,
+            content: Some("hi".into()),
+            embeddings: None,
+            transcription: None,
+            audio: None,
+            images: None,
+            videos: None,
+            model: Some("m".into()),
+            usage: None,
+            tool_calls: Vec::new(),
+            estimated_cost: None,
+            actual_cost: cost.clone(),
+            attribution: Some(Box::new(Attribution {
+                call_id: Uuid::new_v4(),
+                router: "r".into(),
+                model: "m".into(),
+                api_model_id: "m".into(),
+                usage: None,
+                cost,
+                cost_basis: basis,
+                cost_estimated: None,
+                charged_usd_micros,
+                credential_source: None,
+            })),
+            finish_reason: None,
+            reranked: None,
+            attempts: vec![Attempt {
+                sequence: 1,
+                adapter: "r".into(),
+                model: "m".into(),
+                api_model_id: "m".into(),
+                status: AttemptStatus::Success,
+                duration_ms: 10,
+                tokens: None,
+                cost: None,
+                error: None,
+                fallback_triggered: false,
+                location: Some(ExecutionLocation {
+                    plane,
+                    region: None,
+                }),
+                credential_source: None,
+            }],
+        }
+    }
+
+    /// A cloud call with no known price is never charged $0.
+    #[test]
+    fn an_unpriced_cloud_call_is_never_charged_zero() {
+        use gateway::types::{config::Plane, cost::CostBasis};
+        let resp = served(Plane::Cloud, CostBasis::Unpriced, None, 0);
+        assert!(
+            metered_cost(&resp) > 0.0,
+            "an unpriced cloud call charged $0"
+        );
+    }
+
+    /// A cloud call that reported no usage is never charged $0.
+    #[test]
+    fn an_unmetered_cloud_call_is_never_charged_zero() {
+        use gateway::types::{config::Plane, cost::CostBasis};
+        let resp = served(Plane::Cloud, CostBasis::Unmetered, None, 0);
+        assert!(
+            metered_cost(&resp) > 0.0,
+            "an unmetered cloud call charged $0"
+        );
+    }
+
+    /// A priced call is charged exactly what it cost.
+    #[test]
+    fn a_priced_call_is_charged_its_cost() {
+        use gateway::types::{config::Plane, cost::CostBasis};
+        let resp = served(Plane::Cloud, CostBasis::Priced, Some(0.0123), 12_300);
+        assert_eq!(metered_cost(&resp), 0.0123);
+    }
+
+    /// A call served on the local plane costs nothing, whatever the engine knew of its price.
+    #[test]
+    fn a_local_call_is_charged_zero() {
+        use gateway::types::{config::Plane, cost::CostBasis};
+        for basis in [CostBasis::Priced, CostBasis::Unpriced, CostBasis::Unmetered] {
+            let resp = served(Plane::Local, basis, Some(0.0), 0);
+            assert_eq!(metered_cost(&resp), 0.0, "{basis:?}");
+        }
+    }
+
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from
     // input (redaction count > 0); off → content egresses verbatim (count == 0).
     #[test]

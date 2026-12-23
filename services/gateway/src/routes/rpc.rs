@@ -3168,4 +3168,28 @@ mod tests {
             "the root cap must be finite ($0 by default)"
         );
     }
+
+    /// A self-serve org starts with a platform allowance — what it may spend on the operator's
+    /// provider keys — of $0 unless the operator sets a trial amount.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn a_new_org_starts_with_a_zero_platform_allowance() {
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let actor = Uuid::new_v4();
+        let tenant = create_org(&state, actor).await;
+
+        let allowance: Result<(f64, f64), sqlx::Error> = sqlx::query_as(
+            "select amount::float8, spent_amount::float8 from governance.platform_allowances \
+              where tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await;
+        drop_org(&pool, tenant, actor).await;
+
+        let (amount, spent) = allowance.expect("the new org must have a platform allowance row");
+        assert_eq!(amount, 0.0);
+        assert_eq!(spent, 0.0);
+    }
 }

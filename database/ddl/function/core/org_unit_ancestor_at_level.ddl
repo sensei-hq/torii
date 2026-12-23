@@ -21,8 +21,8 @@ as $$
     select ou.id, ou.parent_id, ou.level, up.depth + 1
       from core.org_units ou join up on ou.id = up.parent_id
      where ou.tenant_id = p_tenant
-  )
-  select id from up where level = p_level order by depth limit 1
+  ) cycle id set is_cycle using walk   -- bounded even on a cyclic tree (org_units_tree_shape forbids one)
+  select id from up where level = p_level and not is_cycle order by depth limit 1
 $$;
 
 revoke execute on function org_unit_ancestor_at_level(uuid, uuid, int) from public;

@@ -93,8 +93,12 @@ end $$;
 -- §D Ledger Normalize LN-3c: inference_calls.org_unit_id now FKs → core.org_units, so the test
 -- attribution ids must exist. Seed them (idempotent) for the platform tenant; level 0 (seeded in
 -- unit_levels by P5). Harmless persistence (no node/member → invisible to budget_tree/org reads).
+-- Children of the tenant's seeded root: a tenant has exactly one root (uq_org_units_one_root).
 insert into core.org_units (tenant_id, id, parent_id, level, name, modified_by)
-select '00000000-0000-0000-0000-000000000000', v.id::uuid, null, 0, 'test-unit', 'test'
+select '00000000-0000-0000-0000-000000000000', v.id::uuid,
+       (select id from core.org_units
+         where tenant_id = '00000000-0000-0000-0000-000000000000' and parent_id is null),
+       0, 'test-unit', 'test'
 from (values ('b0de0000-0000-0000-0000-000000000001'),('b0de0000-0000-0000-0000-000000000002'),
              ('b0de0000-0000-0000-0000-0000000000a1'),('b0de0000-0000-0000-0000-0000000000a2'),
              ('b0de0000-0000-0000-0000-0000000000a3'),('b0de0000-0000-0000-0000-0000000000a4'),

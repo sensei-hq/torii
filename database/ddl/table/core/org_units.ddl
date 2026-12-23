@@ -24,6 +24,8 @@ create table if not exists org_units (
 
 create index if not exists idx_org_units_parent on org_units(tenant_id, parent_id);
 create index if not exists idx_org_units_level  on org_units(tenant_id, level);
+-- C3: exactly one org root per tenant (the rest of the tree shape: core.org_units_tree_shape trigger).
+create unique index if not exists uq_org_units_one_root on org_units(tenant_id) where parent_id is null;
 
 comment on table org_units is
 '§D Phase 5: the ONE configurable org tree (arbitrary depth via parent_id, per-tenant labels via

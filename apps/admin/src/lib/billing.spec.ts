@@ -158,6 +158,13 @@ describe('capEditPayload', () => {
 		expect(p.free_floor_enabled).toBe(false)
 	})
 
+	test.each(['$150', '1,000', 'abc', '-5', '1e999', 'NaN'])(
+		'refuses a malformed draft (%s) instead of sending it as no cap',
+		(draft) => {
+			expect(() => capEditPayload(team, draft)).toThrow(/cap/i)
+		}
+	)
+
 	test('never sends the read-only spend counters', () => {
 		const p = capEditPayload(team, '150')
 		expect(p).not.toHaveProperty('spent_amount')

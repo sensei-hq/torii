@@ -603,6 +603,34 @@ mod tests {
         );
     }
 
+    /// A cloud model whose every price component is zero has no known price: the engine is
+    /// handed no pricing (unknown, never free) so a budgeted call refuses it before dispatch.
+    #[test]
+    fn a_zero_priced_cloud_model_is_unpriced() {
+        let row = ModelRow {
+            cost_input_per_1k: 0.0,
+            cost_output_per_1k: 0.0,
+            cost_per_request: Some(0.0),
+            ..claude_row()
+        };
+        let models = build_models(&[row]);
+        assert!(models["claude-sonnet-4-5"].pricing.is_none());
+    }
+
+    /// A flat per-request price alone is a price.
+    #[test]
+    fn a_cloud_model_priced_only_per_request_stays_priced() {
+        let row = ModelRow {
+            cost_input_per_1k: 0.0,
+            cost_output_per_1k: 0.0,
+            cost_per_request: Some(0.04),
+            ..claude_row()
+        };
+        let models = build_models(&[row]);
+        let p = models["claude-sonnet-4-5"].pricing.as_ref().unwrap();
+        assert_eq!(p.per_request, Some(0.04));
+    }
+
     #[test]
     fn build_models_falls_back_to_full_name_for_api_model_id() {
         let row = ModelRow {

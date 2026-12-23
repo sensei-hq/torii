@@ -609,6 +609,91 @@ mod tests {
         );
     }
 
+    /// A chat adapter that answers only when handed [`tenant_key`], and otherwise reports the
+    /// provider's 401 — a tenant credential the provider does not accept.
+    struct AcceptsOnlyTenantKey {
+        id: String,
+    }
+
+    impl Model for AcceptsOnlyTenantKey {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn uses_router_credential(&self) -> bool {
+            true
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for AcceptsOnlyTenantKey {
+        async fn chat(
+            &self,
+            cfg: &RouterConfig,
+            _req: &gateway::types::io::ChatRequest,
+        ) -> Result<gateway::types::io::ChatResponse, GatewayError> {
+            if cfg.api_key.as_deref() != Some(tenant_key().as_str()) {
+                return Err(GatewayError::Authentication {
+                    adapter: self.id.clone(),
+                    message: "invalid x-api-key".into(),
+                });
+            }
+            Ok(gateway::types::io::ChatResponse {
+                content: Some("ok".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// An engine over `chain` with no operator-key allowance, whose only adapters are `chat`.
+    async fn engine_with(
+        chain: &[&str],
+        chat: Vec<Arc<dyn ChatModel>>,
+    ) -> (Gateway, TenantRouterPolicy) {
+        let mut config = config(chain);
+        let policy = apply_operator_allowance(&mut config, &OperatorKeyAllowance::None);
+        let registry = AdapterRegistry::new();
+        for adapter in chat {
+            registry.register_chat(adapter).await;
+        }
+        let gw = Gateway::new(
+            config,
+            registry,
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        (gw, policy)
+    }
+
+    // A provider refusing one tenant's credential says nothing about anyone else's: the next
+    // tenant's call on the same router, with a credential the provider accepts, is served.
+    #[tokio::test]
+    async fn a_refused_tenant_credential_leaves_the_router_serving_other_tenants() {
+        let (gw, policy) = engine_with(
+            &[CLOUD],
+            vec![Arc::new(AcceptsOnlyTenantKey { id: CLOUD.into() })],
+        )
+        .await;
+
+        let mut refused = chat_request();
+        refused
+            .credentials
+            .insert(CLOUD.into(), "sk-not-accepted".into());
+        policy.restrict(&mut refused);
+        execute_for_tenant(&gw, &refused)
+            .await
+            .expect_err("the provider refuses the credential");
+
+        let mut accepted = chat_request();
+        accepted.credentials.insert(CLOUD.into(), tenant_key());
+        policy.restrict(&mut accepted);
+        let resp = execute_for_tenant(&gw, &accepted)
+            .await
+            .expect("another tenant's accepted credential is served");
+        assert_eq!(
+            resp.attempts[0].credential_source,
+            Some(CredentialSource::Caller)
+        );
+    }
+
     #[test]
     fn only_a_credential_shortfall_reads_as_provider_not_connected() {
         assert!(!is_provider_not_connected(&GatewayError::NoCandidates {

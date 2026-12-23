@@ -217,3 +217,220 @@ begin;
   end $$;
 rollback;
 \echo 'ORG TREE CYCLE TEST PASSED'
+
+\echo '== C3 period rollover: daily/weekly/monthly caps reset at the end of each period =='
+begin;
+  do $$
+  declare
+    t    constant uuid := '00000000-0000-0000-0000-000000000000';
+    root constant uuid := (select id from core.org_units where tenant_id = '00000000-0000-0000-0000-000000000000' and parent_id is null);
+    p    text;
+    len  interval;
+    due  uuid;
+    live uuid;
+    old  timestamptz;
+    h    uuid;
+    n    int := 0;
+  begin
+    foreach p in array array['daily', 'weekly', 'monthly'] loop
+      n    := n + 1;
+      len  := case p when 'daily' then interval '1 day' when 'weekly' then interval '7 days' else interval '1 month' end;
+      due  := ('b0d0e000-0000-0000-0000-0000000001' || n || '1')::uuid;
+      live := ('b0d0e000-0000-0000-0000-0000000001' || n || '2')::uuid;
+      old  := now() - len - interval '1 minute';
+      insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+        (t, due,  root, 1, 'Due '  || p, false, 't'),
+        (t, live, root, 1, 'Live ' || p, false, 't');
+      -- both caps are exhausted; only `due` has reached the end of its period.
+      insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,period,enforcement,spent_amount,period_started_at,modified_by) values
+        (t, due,  due,  1, p::governance.budget_period, 'hard', 1, old, 't'),
+        (t, live, live, 1, p::governance.budget_period, 'hard', 1, now() - len + interval '1 minute', 't');
+
+      -- the reserve itself starts the new period: spent resets, the window advances by one period.
+      h := public.budget_reserve(t, due, 0.25);
+      if (select spent_amount from governance.nodes where id = due) <> 0
+         or (select reserved_amount from governance.nodes where id = due) <> 0.25 then
+        raise exception 'FAIL: % cap did not reset at the end of its period', p; end if;
+      if (select period_started_at from governance.nodes where id = due) <> old + len then
+        raise exception 'FAIL: % period did not advance by one period (% → %)', p, old,
+          (select period_started_at from governance.nodes where id = due); end if;
+
+      -- the closed period's spend stays readable.
+      if (select count(*) from governance.node_periods where node_id = due) <> 1
+         or not exists (select 1 from governance.node_periods
+                         where node_id = due and period = p::governance.budget_period
+                           and period_started_at = old and period_ended_at = old + len
+                           and spent_amount = 1 and cap_amount = 1) then
+        raise exception 'FAIL: % closed period was not archived with its spend', p; end if;
+
+      -- exactly one audit row per node per reset.
+      if (select count(*) from audit.audit_events
+           where tenant_id = t and action = 'budget.period_reset' and target_id = due
+             and target_type = 'budget_node' and (data ->> 'spent_amount')::numeric = 1
+             and (data ->> 'period_started_at')::timestamptz = old + len) <> 1 then
+        raise exception 'FAIL: % reset did not write exactly one budget.period_reset audit row', p; end if;
+
+      -- a period that has not ended keeps its spend and still refuses.
+      begin
+        perform public.budget_reserve(t, live, 0.25);
+        raise exception 'FAIL: % cap reset before its period ended', p;
+      exception when check_violation then null; end;
+      if (select spent_amount from governance.nodes where id = live) <> 1
+         or exists (select 1 from governance.node_periods where node_id = live) then
+        raise exception 'FAIL: % live period was archived early', p; end if;
+    end loop;
+
+    raise notice 'C3 daily/weekly/monthly caps reset each period ✓';
+  end $$;
+rollback;
+\echo 'BUDGET PERIOD ROLLOVER TEST PASSED'
+
+\echo '== C3 period rollover: skipped periods, idempotent sweep, spend committed across the boundary =='
+begin;
+  do $$
+  declare
+    t     constant uuid := '00000000-0000-0000-0000-000000000000';
+    root  constant uuid := (select id from core.org_units where tenant_id = '00000000-0000-0000-0000-000000000000' and parent_id is null);
+    gap   constant uuid := 'b0d0e000-0000-0000-0000-000000000141';
+    swept constant uuid := 'b0d0e000-0000-0000-0000-000000000142';
+    held  constant uuid := 'b0d0e000-0000-0000-0000-000000000143';
+    old   timestamptz := now() - interval '3 days 12 hours';
+    h     uuid;
+    rolled int;
+  begin
+    insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+      (t, gap,   root, 1, 'Gap',   false, 't'),
+      (t, swept, root, 1, 'Swept', false, 't'),
+      (t, held,  root, 1, 'Held',  false, 't');
+    insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,period,enforcement,spent_amount,period_started_at,modified_by) values
+      (t, gap,   gap,   1, 'daily', 'hard', 0.7, old, 't'),
+      (t, swept, swept, 1, 'daily', 'hard', 0.6, old, 't'),
+      (t, held,  held,  1, 'daily', 'hard', 0,   now() - interval '1 hour', 't');
+
+    -- several idle periods: the window lands on the current one, and one closed period is archived.
+    perform public.budget_reserve(t, gap, 0.1);
+    if (select period_started_at from governance.nodes where id = gap) <> old + interval '3 days' then
+      raise exception 'FAIL: window did not land on the current period (%)',
+        (select period_started_at from governance.nodes where id = gap); end if;
+    if (select count(*) from governance.node_periods where node_id = gap) <> 1
+       or (select period_ended_at from governance.node_periods where node_id = gap) <> old + interval '1 day' then
+      raise exception 'FAIL: skipped periods were not archived as one closed period'; end if;
+
+    -- the sweep resets due nodes with no reserve, and running it again changes nothing.
+    rolled := public.budget_roll_due(t);
+    if rolled < 1 or (select spent_amount from governance.nodes where id = swept) <> 0 then
+      raise exception 'FAIL: sweep did not reset a due node (rolled %)', rolled; end if;
+    rolled := public.budget_roll_due(t);
+    if rolled <> 0 then
+      raise exception 'FAIL: a second sweep reset % node(s) again', rolled; end if;
+    if (select count(*) from governance.node_periods where node_id = swept) <> 1
+       or (select count(*) from audit.audit_events where action = 'budget.period_reset' and target_id = swept) <> 1 then
+      raise exception 'FAIL: repeated sweeps archived/audited a node more than once'; end if;
+
+    -- a hold reserved in one period and committed in the next: the closed period keeps what was
+    -- spent in it, the commit lands in the period it settles in, and nothing is lost.
+    h := public.budget_reserve(t, held, 0.5);
+    update governance.nodes set spent_amount = 0.2, period_started_at = now() - interval '1 day 1 minute' where id = held;
+    perform public.budget_commit(t, h, 0.3);
+    if (select spent_amount from governance.node_periods where node_id = held) <> 0.2
+       or (select spent_amount from governance.nodes where id = held) <> 0.3
+       or (select reserved_amount from governance.nodes where id = held) <> 0 then
+      raise exception 'FAIL: spend committed across the boundary was misplaced (closed %, current %)',
+        (select spent_amount from governance.node_periods where node_id = held),
+        (select spent_amount from governance.nodes where id = held); end if;
+
+    -- the budget tree shows the current period window.
+    if (select period_started_at from governance.budget_tree_for_tenant where id = gap) <> old + interval '3 days'
+       or (select period_ends_at from governance.budget_tree_for_tenant where id = gap) <> old + interval '4 days' then
+      raise exception 'FAIL: budget tree does not show the current period window'; end if;
+
+    raise notice 'C3 rollover: skipped periods, idempotent sweep, cross-boundary commit ✓';
+  end $$;
+rollback;
+\echo 'BUDGET PERIOD SWEEP TEST PASSED'
+
+\echo '== C3 period rollover under concurrency: one reset per period, no spend lost =='
+-- Two real sessions (dblink) race across the boundary: the second must wait on the path lock and
+-- see the period the first one started, never reset it a second time. Fixtures are committed so
+-- both sessions see them; they are removed before and after (triggers off: the audit ledger is
+-- append-only, so its rows for these test nodes can only be removed that way).
+select not exists (select 1 from pg_extension where extname = 'dblink') as made_dblink \gset
+create extension if not exists dblink with schema extensions;
+\set cleanup 'set session_replication_role = replica; delete from audit.audit_events where target_id in (''b0d0e000-0000-0000-0000-000000000151'',''b0d0e000-0000-0000-0000-000000000152''); delete from governance.node_periods where node_id in (''b0d0e000-0000-0000-0000-000000000151'',''b0d0e000-0000-0000-0000-000000000152''); delete from public.budget_holds where budget_node_id = ''b0d0e000-0000-0000-0000-000000000152''; delete from governance.nodes where id in (''b0d0e000-0000-0000-0000-000000000151'',''b0d0e000-0000-0000-0000-000000000152''); delete from core.org_units where id in (''b0d0e000-0000-0000-0000-000000000152'',''b0d0e000-0000-0000-0000-000000000151''); set session_replication_role = origin;'
+:cleanup
+insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000151',(select id from core.org_units where tenant_id='00000000-0000-0000-0000-000000000000' and parent_id is null),1,'RaceOrg',false,'t'),
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000152','b0d0e000-0000-0000-0000-000000000151',3,'RaceUser',true,'t');
+-- org: $1 daily hard cap, exhausted, its period ended a minute ago. user: uncapped, same window.
+insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,period,enforcement,spent_amount,period_started_at,modified_by) values
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000151','b0d0e000-0000-0000-0000-000000000151',1,'daily','hard',1,now() - interval '1 day 1 minute','t'),
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000152','b0d0e000-0000-0000-0000-000000000152',null,'daily','hard',0,now() - interval '1 day 1 minute','t');
+do $$
+declare
+  org     constant uuid := 'b0d0e000-0000-0000-0000-000000000151';
+  conn    constant text := format('dbname=%s user=%s', current_database(), current_user);
+  reserve constant text := 'select public.budget_reserve(''00000000-0000-0000-0000-000000000000'',''b0d0e000-0000-0000-0000-000000000152'',%s)::text';
+  old     timestamptz := (select period_started_at from governance.nodes where id = 'b0d0e000-0000-0000-0000-000000000151');
+  ha      uuid;
+  hb      text;
+begin
+  perform extensions.dblink_connect('race_a', conn);
+  perform extensions.dblink_connect('race_b', conn);
+
+  -- 1. two reserves across the boundary: A resets and holds the lock, B waits, then reserves in
+  --    the period A started.
+  perform * from extensions.dblink('race_a', 'begin') as x(s text);
+  select h::uuid into ha from extensions.dblink('race_a', format(reserve, '0.5')) as x(h text);
+  perform extensions.dblink_send_query('race_b', format(reserve, '0.4'));
+  perform pg_sleep(0.3);
+  if extensions.dblink_is_busy('race_b') = 0 then
+    raise exception 'FAIL: a concurrent reserve did not wait for the path lock'; end if;
+  perform * from extensions.dblink('race_a', 'commit') as x(s text);
+  select h into hb from extensions.dblink_get_result('race_b') as x(h text);
+  perform * from extensions.dblink_get_result('race_b') as x(h text);
+  if hb is null then raise exception 'FAIL: the waiting reserve was refused after the reset'; end if;
+
+  if (select count(*) from governance.node_periods where node_id = org) <> 1
+     or (select count(*) from audit.audit_events where action = 'budget.period_reset' and target_id = org) <> 1 then
+    raise exception 'FAIL: concurrent reserves reset the period more than once'; end if;
+  if (select period_started_at from governance.nodes where id = org) <> old + interval '1 day'
+     or (select spent_amount from governance.nodes where id = org) <> 0
+     or (select reserved_amount from governance.nodes where id = org) <> 0.9 then
+    raise exception 'FAIL: concurrent reserves left the node inconsistent (start %, spent %, reserved %)',
+      (select period_started_at from governance.nodes where id = org),
+      (select spent_amount from governance.nodes where id = org),
+      (select reserved_amount from governance.nodes where id = org); end if;
+
+  -- 2. a commit racing a reserve across the next boundary: every dollar is in exactly one period.
+  perform * from extensions.dblink('race_b', 'update governance.nodes set period_started_at = period_started_at - interval ''1 day'' where id in (''b0d0e000-0000-0000-0000-000000000151'',''b0d0e000-0000-0000-0000-000000000152'')') as x(s text);
+  perform * from extensions.dblink('race_a', 'begin') as x(s text);
+  perform * from extensions.dblink('race_a', format('select public.budget_commit(''00000000-0000-0000-0000-000000000000'',%L,0.3)::text', ha)) as x(r text);
+  perform extensions.dblink_send_query('race_b', format(reserve, '0.1'));
+  perform pg_sleep(0.3);
+  if extensions.dblink_is_busy('race_b') = 0 then
+    raise exception 'FAIL: a reserve did not wait for a concurrent commit'; end if;
+  perform * from extensions.dblink('race_a', 'commit') as x(s text);
+  select h into hb from extensions.dblink_get_result('race_b') as x(h text);
+  perform * from extensions.dblink_get_result('race_b') as x(h text);
+
+  if (select count(*) from governance.node_periods where node_id = org) <> 2
+     or (select count(*) from audit.audit_events where action = 'budget.period_reset' and target_id = org) <> 2 then
+    raise exception 'FAIL: a racing commit and reserve reset the period more than once'; end if;
+  if (select sum(spent_amount) from governance.node_periods where node_id = org)
+     + (select spent_amount from governance.nodes where id = org) <> 1.3 then
+    raise exception 'FAIL: spend was lost across a concurrent reset (closed %, current %)',
+      (select sum(spent_amount) from governance.node_periods where node_id = org),
+      (select spent_amount from governance.nodes where id = org); end if;
+  if (select reserved_amount from governance.nodes where id = org) <> 0.5 then
+    raise exception 'FAIL: reservations drifted across a concurrent reset (reserved %)',
+      (select reserved_amount from governance.nodes where id = org); end if;
+
+  perform extensions.dblink_disconnect('race_a');
+  perform extensions.dblink_disconnect('race_b');
+  raise notice 'C3 concurrent rollover: one reset per period, no spend lost ✓';
+end $$;
+:cleanup
+\if :made_dblink
+  drop extension dblink;
+\endif
+\echo 'BUDGET PERIOD CONCURRENCY TEST PASSED'

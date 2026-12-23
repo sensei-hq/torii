@@ -84,9 +84,24 @@ impl Default for EmbedBatchLimits {
     }
 }
 
-/// Split `texts` into consecutive request-sized batches within `limits`.
-fn batches(texts: &[String], _limits: EmbedBatchLimits) -> Vec<Range<usize>> {
-    std::iter::once(0..texts.len()).collect()
+/// Split `texts` into consecutive request-sized batches within `limits`. A single text over the
+/// token limit still goes, alone: splitting one text would change its embedding, and the model's
+/// context window is the provider's to enforce.
+fn batches(texts: &[String], limits: EmbedBatchLimits) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut tokens) = (0, 0u64);
+    for (i, t) in texts.iter().enumerate() {
+        let n = max_tokens(t);
+        if i > start && (i - start >= limits.max_inputs || tokens + n > limits.max_tokens) {
+            out.push(start..i);
+            (start, tokens) = (i, 0);
+        }
+        tokens += n;
+    }
+    if start < texts.len() {
+        out.push(start..texts.len());
+    }
+    out
 }
 
 /// Check a configured embedding chain against the `vector(1024)` contract. Ready only when the
@@ -144,7 +159,8 @@ pub fn check_embed_chain(
 
 /// Resolve and check the named embedding chain against the loaded config and the catalog's
 /// declared output dimensions (`catalog.model_capabilities.capability_details->>'output_dim'`
-/// on the `embedding` capability).
+/// on the `embedding` capability), and read the model's batch limits from the same row
+/// (`max_batch_inputs` / `max_batch_tokens`, falling back to [`EmbedBatchLimits::default`]).
 pub async fn resolve_embed_chain(
     pool: &sqlx::PgPool,
     config: &GatewayConfig,
@@ -154,8 +170,10 @@ pub async fn resolve_embed_chain(
     let models: Vec<String> = chain
         .map(|c| c.models.iter().map(|e| e.model.clone()).collect())
         .unwrap_or_default();
-    let rows: Vec<(String, i64)> = sqlx::query_as(
-        "select m.full_name::text, (mc.capability_details->>'output_dim')::bigint \
+    let rows: Vec<(String, i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "select m.full_name::text, (mc.capability_details->>'output_dim')::bigint, \
+                (mc.capability_details->>'max_batch_inputs')::bigint, \
+                (mc.capability_details->>'max_batch_tokens')::bigint \
            from catalog.models m \
            join catalog.model_capabilities mc on mc.model_id = m.id and mc.supported \
            join catalog.capability_types c on c.id = mc.capability_id and c.name = 'embedding' \
@@ -165,7 +183,24 @@ pub async fn resolve_embed_chain(
     .fetch_all(pool)
     .await
     .map_err(|e| format!("embedding chain '{name}': catalog lookup failed: {e}"))?;
-    let mut ready = check_embed_chain(name, chain, &rows.into_iter().collect())?;
+    let dims = rows.iter().map(|(m, d, ..)| (m.clone(), *d)).collect();
+    let mut ready = check_embed_chain(name, chain, &dims)?;
+    if let Some((_, _, inputs, tokens)) = rows.iter().find(|(m, ..)| *m == ready.model) {
+        let positive = |key: &str, v: Option<i64>| match v {
+            Some(n) if n <= 0 => Err(format!(
+                "embedding model '{}' (chain '{name}') declares {key} {n}; it must be positive",
+                ready.model
+            )),
+            v => Ok(v),
+        };
+        let fallback = EmbedBatchLimits::default();
+        ready.batch = EmbedBatchLimits {
+            max_inputs: positive("max_batch_inputs", *inputs)?
+                .map_or(fallback.max_inputs, |n| n as usize),
+            max_tokens: positive("max_batch_tokens", *tokens)?
+                .map_or(fallback.max_tokens, |n| n as u64),
+        };
+    }
     ready.pricing = config
         .models
         .get(&ready.model)

@@ -8,7 +8,10 @@
 -- them would index or query with incomparable vectors. Switching an existing corpus to another
 -- chain's model means re-ingesting it (documents record the model in embedding_model).
 -- `output_dim` on the embedding capability row is what the model emits as served — the boot check
--- reads it. No-hardcoded-ops: models, endpoints and prices live here, never in code.
+-- reads it. `max_batch_inputs` / `max_batch_tokens` on the same row cap one embedding request
+-- (texts, and tokens counted at the worst case of one per byte); a document's chunks are sent in
+-- batches within them, and a model without them gets the gateway's fallbacks.
+-- No-hardcoded-ops: models, endpoints, prices and limits live here, never in code.
 -- Idempotent (WHERE NOT EXISTS) — applied via dbd import `after:` and safe to run standalone.
 set search_path to public, config, extensions;
 
@@ -43,6 +46,17 @@ update catalog.model_capabilities mc
  where mc.model_id = m.id and mc.capability_id = c.id
    and m.full_name in ('mxbai-embed-large', 'mistral-embed') and c.name = 'embedding'
    and not coalesce(mc.capability_details, '{}'::jsonb) ? 'output_dim';
+
+-- Hosted Mistral refuses a request over ~16k tokens in all ("too many tokens overall, split into
+-- more batches"). Added only where absent, so an operator's own limits are never overwritten.
+update catalog.model_capabilities mc
+   set capability_details = '{"max_batch_inputs": 128, "max_batch_tokens": 16000}'::jsonb
+                            || coalesce(mc.capability_details, '{}'::jsonb),
+       modified_by = 'seed:c5'
+  from catalog.models m, catalog.capability_types c
+ where mc.model_id = m.id and mc.capability_id = c.id
+   and m.full_name = 'mistral-embed' and c.name = 'embedding'
+   and not (coalesce(mc.capability_details, '{}'::jsonb) ?| array['max_batch_inputs', 'max_batch_tokens']);
 
 -- 3. endpoints: the ollama router's OpenAI-compat /v1/embeddings, and OpenRouter's.
 insert into catalog.model_endpoints

@@ -57,6 +57,22 @@ call's stored trace records whose credential served every attempt (`credential_s
 `operator`), never the value. Platform-internal calls that carry no tenant credential (the C6 judge,
 RAG embedding) get no operator env key for a router outside the allowance either.
 
+When a tenant's credentials cannot be used — the vault fails to read or decrypt them, or BYOK is off on
+the instance because no KEK resolved at boot — a call that would otherwise be refused answers
+`503 {"code":"credential_service_unavailable"}` instead, since connecting a provider would not help.
+
+A provider limit reported on a tenant's own credential (a 401, exhausted credits, a rate limit on that
+key) stays with that credential: after the call, the endpoint lockout its failed attempts left is
+cleared, so the endpoint keeps serving other tenants (`keys::execute_for_tenant`).
+
+**Running more than one machine.** The decrypted-credential cache is per process, and a credential
+write (connect / rotate / revoke in Connections) invalidates it only on the machine that served the
+write. A tenant with no credentials yet is never cached as such, so its first connected provider is
+used everywhere on the next call. Once a tenant has credentials cached on a machine, a later change
+to them — another provider added, a key rotated or revoked — reaches that machine only after a
+restart. Until the cache is invalidated across instances, deploy the gateway as a single machine
+(Fly: one machine in the app) or restart machines after credential changes.
+
 ## Verified end-to-end
 
 A JWT-bearing `POST /v1/chat` with `chain:"local"` routes to on-device **Ollama** and returns a real

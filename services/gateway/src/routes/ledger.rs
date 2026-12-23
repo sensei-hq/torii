@@ -588,17 +588,7 @@ pub async fn get_budgets(
         Ok(t) => t,
         Err(resp) => return *resp,
     };
-    let nodes: Result<Value, _> = sqlx::query_scalar(
-        "select coalesce(json_agg(t order by t.kind), '[]'::json) from ( \
-           select id, parent_id, kind, name, \
-                  cap_amount::float8 as cap_amount, spent_amount::float8 as spent_amount, \
-                  reserved_amount::float8 as reserved_amount, enforcement, period, \
-                  alert_threshold::float8 as alert_threshold, free_floor_enabled \
-             from governance.budget_tree_for_tenant where tenant_id = $1) t",
-    )
-    .bind(tenant)
-    .fetch_one(&state.pool)
-    .await;
+    let nodes = tenant_budget_nodes(&state.pool, tenant).await;
     let requests: Result<Value, _> = sqlx::query_scalar(
         "select coalesce(json_agg(t order by t.created_at desc), '[]'::json) from ( \
            select id, node_id, requested_by, requested_cap::float8 as requested_cap, \
@@ -619,6 +609,21 @@ pub async fn get_budgets(
             (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response()
         }
     }
+}
+
+/// The tenant's budget tree nodes (cap/spent/reserved per node) for `GET /v1/budgets`.
+async fn tenant_budget_nodes(pool: &sqlx::PgPool, tenant: Uuid) -> sqlx::Result<Value> {
+    sqlx::query_scalar(
+        "select coalesce(json_agg(t order by t.kind), '[]'::json) from ( \
+           select id, parent_id, kind, name, \
+                  cap_amount::float8 as cap_amount, spent_amount::float8 as spent_amount, \
+                  reserved_amount::float8 as reserved_amount, enforcement, period, \
+                  alert_threshold::float8 as alert_threshold, free_floor_enabled \
+             from governance.budget_tree_for_tenant where tenant_id = $1) t",
+    )
+    .bind(tenant)
+    .fetch_one(pool)
+    .await
 }
 
 /// `GET /v1/apikeys` — the tenant's API keys, **masked** (prefix/binding/scope/status,
@@ -2313,5 +2318,121 @@ mod run_detail_read {
                 .await
                 .unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tree_period {
+    //! Hits local Supabase (55322) or $DATABASE_URL. Ignored by default — run with:
+    //!   `cargo test -p torii-gateway -- --ignored budget_tree_period`
+    use super::tenant_budget_nodes;
+    use sqlx::postgres::PgPoolOptions;
+    use uuid::Uuid;
+
+    async fn pool() -> sqlx::PgPool {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect local Supabase (55322)")
+    }
+
+    /// A tenant whose root node has a $1 daily hard cap, fully spent, whose period ended a minute ago.
+    async fn tenant_with_an_ended_daily_period(pool: &sqlx::PgPool) -> (Uuid, Uuid) {
+        let (tenant, root) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query(
+            "insert into core.tenants (id, name, slug, modified_by) values ($1, 'period-test', $2, 'period-test')",
+        )
+        .bind(tenant)
+        .bind(format!("period-test-{tenant}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("insert into core.unit_levels (tenant_id, level, label) values ($1, 0, 'Org')")
+            .bind(tenant)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into core.org_units (tenant_id, id, parent_id, level, name, modified_by) \
+             values ($1, $2, null, 0, 'Org', 'period-test')",
+        )
+        .bind(tenant)
+        .bind(root)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into governance.nodes (tenant_id, id, org_unit_id, cap_amount, period, \
+               enforcement, spent_amount, period_started_at, modified_by) \
+             values ($1, $2, $2, 1, 'daily', 'hard', 1, now() - interval '1 day 1 minute', 'period-test')",
+        )
+        .bind(tenant)
+        .bind(root)
+        .execute(pool)
+        .await
+        .unwrap();
+        (tenant, root)
+    }
+
+    /// Remove the tenant — its audit rows first, with triggers off (the ledger is append-only).
+    async fn drop_tenant(pool: &sqlx::PgPool, tenant: Uuid) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("delete from audit.audit_events where tenant_id = $1")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("delete from core.tenants where id = $1")
+            .bind(tenant)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// The budget tree is read in the current period: a node whose period ended shows its new
+    /// window and a reset spent bar, without waiting for a reserve or the sweep.
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn the_budget_tree_shows_the_current_period_window() {
+        let pool = pool().await;
+        let (tenant, root) = tenant_with_an_ended_daily_period(&pool).await;
+
+        let nodes = tenant_budget_nodes(&pool, tenant).await.unwrap();
+        let node = nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == root.to_string())
+            .cloned()
+            .expect("the root node is in the tree");
+        let start = node["period_started_at"]
+            .as_str()
+            .expect("period_started_at");
+        let end = node["period_ends_at"].as_str().expect("period_ends_at");
+        let (in_window, one_day): (bool, bool) = sqlx::query_as(
+            "select now() >= $1::timestamptz and now() < $2::timestamptz, \
+                    $2::timestamptz - $1::timestamptz = interval '1 day'",
+        )
+        .bind(start)
+        .bind(end)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            in_window,
+            "now is inside the window shown ({start} .. {end})"
+        );
+        assert!(one_day, "a daily window is one day long ({start} .. {end})");
+        assert_eq!(node["spent_amount"].as_f64(), Some(0.0), "{node}");
+
+        drop_tenant(&pool, tenant).await;
     }
 }

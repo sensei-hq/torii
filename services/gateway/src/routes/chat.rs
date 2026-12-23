@@ -1418,6 +1418,14 @@ mod tests {
 
     /// [`unreachable_db_state`] with the given operator-key policy.
     fn unreachable_db_state_with(router_policy: crate::keys::TenantRouterPolicy) -> SharedState {
+        unreachable_db_state_with_keys(router_policy, crate::state::TenantKeyCache::new(None))
+    }
+
+    /// [`unreachable_db_state`] with the given operator-key policy and tenant credential cache.
+    fn unreachable_db_state_with_keys(
+        router_policy: crate::keys::TenantRouterPolicy,
+        tenant_keys: crate::state::TenantKeyCache,
+    ) -> SharedState {
         use gateway::adapters::AdapterRegistry;
         use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
         use std::sync::Arc;
@@ -1454,7 +1462,7 @@ mod tests {
             pool,
             gateway,
             jwks: tokio::sync::RwLock::new(jsonwebtoken::jwk::JwkSet { keys: Vec::new() }),
-            tenant_keys: crate::state::TenantKeyCache::new(None),
+            tenant_keys,
             router_policy,
             object_store,
             ingestor,
@@ -1585,6 +1593,68 @@ mod tests {
             duration_ms: 1,
         };
         assert_eq!(engine_error(&outage, &excluded).0, StatusCode::BAD_GATEWAY);
+    }
+
+    /// A tenant credential cache whose vault store reaches no database: every lookup fails.
+    fn unreachable_credential_store() -> crate::state::TenantKeyCache {
+        use base64::Engine;
+        let kek = vault::EnvKekProvider::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+            vault::Profile::Dev,
+        )
+        .expect("a 32-byte KEK");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
+            .connect_lazy("postgresql://postgres:postgres@127.0.0.1:1/postgres")
+            .expect("a lazy pool never connects up front");
+        crate::state::TenantKeyCache::new(Some(vault::Vault::new(
+            crate::state::GatewayKek::Env(kek),
+            vault::PostgresVaultStore::new(pool),
+        )))
+    }
+
+    /// The engine's answer when the policy excluded every candidate.
+    fn excluded_shortfall() -> gateway::types::error::GatewayError {
+        gateway::types::error::GatewayError::NoCandidates {
+            capability: gateway::types::capability::Capability::TextChat,
+            skipped: vec![format!(
+                "anthropic:claude-sonnet-4-5 — {}",
+                gateway::SkipReason::ExcludedByPolicy
+            )],
+        }
+    }
+
+    fn assert_credential_service_unavailable((code, body): (StatusCode, String)) {
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+        assert_eq!(body["code"], "credential_service_unavailable");
+    }
+
+    // A tenant whose credentials could not be read may well have connected a provider: the
+    // answer is a service error, not a "connect a provider" remedy it has already applied.
+    #[tokio::test]
+    async fn an_unreadable_credential_store_answers_credential_service_unavailable() {
+        let state = unreachable_db_state_with_keys(
+            anthropic_requires_a_credential(),
+            unreachable_credential_store(),
+        );
+        let (mut ireq, _) = build_inference_request(&req_with("hi"), true, true);
+
+        let creds = inject_tenant_credentials(&state, Some(Uuid::new_v4()), &mut ireq).await;
+
+        assert_credential_service_unavailable(engine_error(&excluded_shortfall(), &creds));
+    }
+
+    // With tenant credentials unavailable on this instance (no KEK), no tenant's connected
+    // provider can be used — the same service error, not "connect a provider".
+    #[tokio::test]
+    async fn with_tenant_credentials_disabled_a_shortfall_answers_credential_service_unavailable() {
+        let state = unreachable_db_state_with(anthropic_requires_a_credential());
+        let (mut ireq, _) = build_inference_request(&req_with("hi"), true, true);
+
+        let creds = inject_tenant_credentials(&state, Some(Uuid::new_v4()), &mut ireq).await;
+
+        assert_credential_service_unavailable(engine_error(&excluded_shortfall(), &creds));
     }
 
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from

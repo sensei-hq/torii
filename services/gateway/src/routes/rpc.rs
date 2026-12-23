@@ -1808,12 +1808,18 @@ pub async fn platform_allowance_get(
 pub struct SetAllowance {
     pub tenant_id: Uuid,
     pub amount: f64,
+    /// Release every in-flight hold on the allowance (`reserved_amount` to 0), for holds left
+    /// by calls that never settled (a gateway that stopped mid-call). A call still running
+    /// settles against what is left, never below 0. Default false.
+    #[serde(default)]
+    pub release_holds: bool,
 }
 
 /// `POST /rpc/platform/allowances/set` — the operator sets a tenant's platform allowance, in USD
-/// (DECISIONS §12 (c)). Spend already recorded is kept, so lowering the amount below it leaves
-/// nothing remaining. Audited in the tenant (`platform.allowance.set`, with the new and previous
-/// amounts). Operator only ([`authorize_operator`], `budget.write`).
+/// (DECISIONS §12 (c)), and with `release_holds` releases its in-flight holds. Spend already
+/// recorded is kept, so lowering the amount below it leaves nothing remaining. Audited in the
+/// tenant (`platform.allowance.set`, with the new and previous amounts, and the amount released
+/// when holds were released). Operator only ([`authorize_operator`], `budget.write`).
 pub async fn platform_allowance_set(
     Extension(claims): Extension<Claims>,
     State(state): State<SharedState>,
@@ -1830,8 +1836,11 @@ pub async fn platform_allowance_set(
         )
             .into_response();
     }
-    let previous = match read_allowance(&state.pool, body.tenant_id).await {
-        Ok(Some(view)) => view["amount"].as_f64().unwrap_or(0.0),
+    let (previous, reserved) = match read_allowance(&state.pool, body.tenant_id).await {
+        Ok(Some(view)) => (
+            view["amount"].as_f64().unwrap_or(0.0),
+            view["reserved"].as_f64().unwrap_or(0.0),
+        ),
         Ok(None) => return (StatusCode::NOT_FOUND, "no such tenant").into_response(),
         Err(e) => {
             tracing::error!("platform_allowance_set: read: {e}");
@@ -1842,16 +1851,23 @@ pub async fn platform_allowance_set(
         "insert into governance.platform_allowances (tenant_id, amount, modified_by) \
          values ($1, $2::numeric, $3) \
          on conflict (tenant_id) do update set \
-           amount = excluded.amount, modified_at = now(), modified_by = excluded.modified_by",
+           amount = excluded.amount, \
+           reserved_amount = case when $4 then 0 else platform_allowances.reserved_amount end, \
+           modified_at = now(), modified_by = excluded.modified_by",
     )
     .bind(body.tenant_id)
     .bind(body.amount)
     .bind(actor.to_string())
+    .bind(body.release_holds)
     .execute(&state.pool)
     .await;
     if let Err(e) = write {
         tracing::error!("platform_allowance_set: {e}");
         return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+    }
+    let mut data = json!({ "amount": body.amount, "previous": previous });
+    if body.release_holds {
+        data["released"] = json!(reserved);
     }
     audit_data(
         &state,
@@ -1860,7 +1876,7 @@ pub async fn platform_allowance_set(
         "platform.allowance.set",
         "tenant",
         Some(body.tenant_id),
-        json!({ "amount": body.amount, "previous": previous }),
+        data,
     )
     .await;
     match read_allowance(&state.pool, body.tenant_id).await {
@@ -3468,6 +3484,7 @@ mod tests {
                 Json(super::SetAllowance {
                     tenant_id: tenant,
                     amount: 5.0,
+                    release_holds: false,
                 }),
             )
             .await,
@@ -3480,6 +3497,7 @@ mod tests {
                 Json(super::SetAllowance {
                     tenant_id: tenant,
                     amount: -1.0,
+                    release_holds: false,
                 }),
             )
             .await,
@@ -3543,6 +3561,7 @@ mod tests {
             Json(super::SetAllowance {
                 tenant_id: tenant,
                 amount: 1000.0,
+                release_holds: false,
             }),
         )
         .await

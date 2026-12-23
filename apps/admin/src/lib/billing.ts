@@ -110,9 +110,15 @@ export function costBreakdown(requests: RequestRow[]): CostBreakdown {
  * The upsert payload for a cap edit on the budget tree: the node exactly as read, with only the
  * cap replaced. A blank draft means uncapped (null). Built by the same `upsertPayload` the
  * Hierarchy & budgets screen uses, so the edit carries parent, period, enforcement, alert and
- * floor through unchanged (the gateway replaces the whole row).
+ * floor through unchanged (the gateway replaces the whole row). Anything other than a plain
+ * non-negative number throws, so a typo never reaches the gateway as "no cap".
  */
 export function capEditPayload(n: BudgetNode, draft: string): Record<string, unknown> {
 	const raw = draft.trim()
-	return upsertPayload(n, { cap_amount: raw === '' ? null : Number(raw) })
+	if (raw === '') return upsertPayload(n, { cap_amount: null })
+	const cap = /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : NaN
+	if (!Number.isFinite(cap)) {
+		throw new Error(`Enter the cap as a plain amount, e.g. 150 or 12.50 — "${raw}" is not one.`)
+	}
+	return upsertPayload(n, { cap_amount: cap })
 }

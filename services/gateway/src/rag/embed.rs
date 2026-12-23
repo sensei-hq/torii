@@ -140,6 +140,11 @@ impl Embedder for EngineEmbedder {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            // gateway v0.17.0: no ledger session/project, and a candidate without a
+            // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
+            session_id: None,
+            project_id: None,
+            credential_policy: Default::default(),
         };
         let resp = self
             .gw

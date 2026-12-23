@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use gateway::types::capability::Capability;
-use gateway::types::request::{InferenceRequest, Message, MessageRole, Payload};
-use gateway::Gateway;
+use gateway::types::request::{InferenceRequest, InferenceResponse, Message, MessageRole, Payload};
+use gateway::{Gateway, GatewayError};
 
 // ── Serde contract types (match the frontend's InferResult / ModelInfo) ──────
 
@@ -61,19 +61,60 @@ pub async fn infer(
         })
         .collect();
 
-    let req = InferenceRequest {
+    // Default to the user's persisted choice (falls back to "gemma2:2b" when
+    // unset) — see `commands::models::{set_default_model, read_default}`.
+    let model = args
+        .model
+        .unwrap_or_else(crate::commands::models::read_default);
+    let start = std::time::Instant::now();
+    let response = local_chat_turn(&state, messages, model, args.system, args.max_tokens)
+        .await
+        .map_err(|e| e.to_string())?;
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    Ok(InferResult {
+        content: response.content.unwrap_or_default(),
+        model: response.model,
+        plane: "local".into(),
+        cost_usd: 0.0,
+        duration_ms,
+    })
+}
+
+/// Run one local chat turn on `model` through the embedded engine.
+async fn local_chat_turn(
+    gw: &Gateway,
+    messages: Vec<Message>,
+    model: String,
+    system: Option<String>,
+    max_tokens: Option<u32>,
+) -> Result<InferenceResponse, GatewayError> {
+    crate::gateway::ensure_local_model(gw, &model).await?;
+    let req = local_chat_request(messages, model, system, max_tokens);
+    gw.execute(&req).await
+}
+
+/// The engine request for one local chat turn on `model`.
+///
+/// A direct `embedded-llama` + `model` call: gateway v0.17.0 refuses `chain` + `model`
+/// without a `router` (it used to walk `local-chat` and send `model` to the same
+/// in-process adapter). The direct call needs `model` in the engine config, which
+/// [`local_chat_turn`] ensures first.
+fn local_chat_request(
+    messages: Vec<Message>,
+    model: String,
+    system: Option<String>,
+    max_tokens: Option<u32>,
+) -> InferenceRequest {
+    InferenceRequest {
         capability: Capability::TextChat,
-        // Default to the user's persisted choice (falls back to "gemma2:2b" when
-        // unset) — see `commands::models::{set_default_model, read_default}`.
-        model: args
-            .model
-            .or_else(|| Some(crate::commands::models::read_default())),
-        router: None,
-        chain: Some("local-chat".into()),
+        model: Some(model),
+        router: Some("embedded-llama".into()),
+        chain: None,
         payload: Payload::Chat {
             messages,
-            system: args.system,
-            max_tokens: args.max_tokens.or(Some(1024)),
+            system,
+            max_tokens: max_tokens.or(Some(1024)),
             temperature: None,
             tools: Vec::new(),
             // gateway v0.15.0 (gh#97): no output constraint, tool forcing or sampling overrides.
@@ -82,11 +123,14 @@ pub async fn infer(
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            // gateway v0.17.0 (gh#203): no prompt caching, no provider thinking.
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         // MIG-3 (v0.4.6): AUTH/panel/consensus addressing — unused on the local plane.
         auth: None,
-        // SP-ROUTE-1: the local chain's own order is the policy.
+        // SP-ROUTE-1: a direct call has one candidate; no routing preferences.
         routing: None,
         panel: None,
         consensus: None,
@@ -98,19 +142,12 @@ pub async fn infer(
         // timeout (120s, `baseline_local_config`) bounds the call.
         correlation_id: None,
         timeout_ms: None,
-    };
-
-    let start = std::time::Instant::now();
-    let response = state.execute(&req).await.map_err(|e| e.to_string())?;
-    let duration_ms = start.elapsed().as_millis() as u64;
-
-    Ok(InferResult {
-        content: response.content.unwrap_or_default(),
-        model: response.model,
-        plane: "local".into(),
-        cost_usd: 0.0,
-        duration_ms,
-    })
+        // gateway v0.17.0: no ledger session/project, and a candidate without a
+        // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
+        session_id: None,
+        project_id: None,
+        credential_policy: Default::default(),
+    }
 }
 
 /// List all models configured in the embedded gateway.
@@ -148,46 +185,65 @@ pub async fn gateway_status(
 
 #[cfg(test)]
 mod tests {
-    use gateway::types::capability::Capability;
-    use gateway::types::request::{InferenceRequest, Message, MessageRole, Payload};
+    use gateway::adapters::AdapterRegistry;
+    use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+    use gateway::types::request::{Message, MessageRole};
+    use gateway::{Gateway, GatewayError};
+
+    fn hello() -> Vec<Message> {
+        vec![Message::text(
+            MessageRole::User,
+            "Reply with the single word: hello",
+        )]
+    }
+
+    /// gateway v0.17.0 refuses a request carrying `chain` and `model` and no `router`
+    /// (`InvalidRequest`, before selection). With no adapter registered the engine can only
+    /// fail, but it must fail for want of an adapter — never refuse the request's shape.
+    #[tokio::test]
+    async fn a_chat_turn_on_the_chosen_model_is_a_request_the_engine_accepts() {
+        let gw = Gateway::new(
+            crate::gateway::baseline_local_config(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        let req = super::local_chat_request(hello(), "gemma2:2b".into(), None, Some(8));
+        let err = gw
+            .execute(&req)
+            .await
+            .expect_err("no adapter is registered, so the turn cannot be served");
+        assert!(
+            !matches!(err, GatewayError::InvalidRequest { .. }),
+            "the engine refused the request itself: {err}"
+        );
+    }
+
+    /// Any model the user has installed — not only the baseline `gemma2:2b` — must reach the
+    /// adapter: a direct call needs the model in the engine config (gateway v0.17.0 refuses
+    /// it at selection with `ModelNotFound` otherwise), and v0.16's `local-chat` walk sent any
+    /// model id to the same adapter. With no adapter registered the turn still fails, but
+    /// for want of an adapter, never because the model is unknown.
+    #[tokio::test]
+    async fn a_chat_turn_on_a_non_baseline_local_model_gets_past_selection() {
+        let gw = Gateway::new(
+            crate::gateway::baseline_local_config(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        let err = super::local_chat_turn(&gw, hello(), "llama3.2:3b".into(), None, Some(8))
+            .await
+            .expect_err("no adapter is registered, so the turn cannot be served");
+        assert!(
+            matches!(err, GatewayError::AllAttemptsFailed { .. }),
+            "the turn failed before reaching the adapter: {err:?}"
+        );
+    }
 
     #[tokio::test]
     #[ignore] // loads gemma2:2b — slow; run explicitly: cargo test -p app -- --ignored infer_smoke
     async fn infer_smoke() {
         let gw = crate::gateway::build_gateway().await;
-
-        let req = InferenceRequest {
-            routing: None, // no per-request provider routing preferences
-            capability: Capability::TextChat,
-            model: Some("gemma2:2b".into()),
-            router: None,
-            chain: Some("local-chat".into()),
-            payload: Payload::Chat {
-                messages: vec![Message::text(
-                    MessageRole::User,
-                    "Reply with the single word: hello",
-                )],
-                system: None,
-                max_tokens: Some(64),
-                temperature: None,
-                tools: Vec::new(),
-                response_format: None,
-                tool_choice: None,
-                top_p: None,
-                stop: Vec::new(),
-                seed: None,
-            },
-            budget: None,
-            // MIG-3 (v0.4.6): AUTH/panel/consensus addressing — unused on the local plane.
-            auth: None,
-            panel: None,
-            consensus: None,
-            // gateway v0.5.0 added these to `InferenceRequest`; mirror the non-test path.
-            allow_fallback: true,
-            credentials: Default::default(),
-            correlation_id: None,
-            timeout_ms: None,
-        };
+        let req = super::local_chat_request(hello(), "gemma2:2b".into(), None, Some(64));
 
         let res = gw.execute(&req).await.expect("infer ok");
         assert!(

@@ -17,6 +17,7 @@ fn started() -> JournalEvent {
         version: "v1".into(),
         budget: None,
         money_budget: None,
+        issuer: None,
     }
 }
 

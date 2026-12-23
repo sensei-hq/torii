@@ -22,6 +22,7 @@ async fn a_consumer_that_never_reads_cannot_stall_a_drive() {
                 kind: NodeKind::AwaitSignal {
                     timeout: None,
                     key: None,
+                    approvers: None,
                 },
                 deps: vec![],
             })

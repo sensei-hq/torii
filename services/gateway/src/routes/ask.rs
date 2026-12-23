@@ -258,6 +258,9 @@ pub async fn ask(
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            // gateway v0.17.0 (gh#203): no prompt caching, no provider thinking.
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         auth: None,
@@ -269,6 +272,11 @@ pub async fn ask(
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        // gateway v0.17.0: no ledger session/project, and a candidate without a
+        // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
+        session_id: None,
+        project_id: None,
+        credential_policy: Default::default(),
     };
     inject_tenant_credentials(&state, Some(tenant), &mut ireq).await;
 
@@ -426,6 +434,13 @@ pub async fn ask(
         fallback_sequence: resp.attempts.len() as u8,
         recorded_at: Utc::now(),
         run_id: None,
+        // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+        // source, caller attribution, cost basis and hold settlement are not carried yet.
+        credential_source: None,
+        caller_id: None,
+        cost_basis: None,
+        charged_usd_micros: None,
+        reservations: Vec::new(),
     };
     if let Err(e) = store.insert_inference_call(&call).await {
         tracing::warn!("ask: persist inference_call failed (best-effort): {e}");

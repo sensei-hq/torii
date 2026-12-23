@@ -241,6 +241,7 @@ async fn priced_run(journal: &PgJournal, run: RunId, cap: u64, costs: &[u64]) {
                 money_budget: Some(MoneyBudget {
                     total_micro_usd: cap,
                 }),
+                issuer: None,
             },
         )
         .await

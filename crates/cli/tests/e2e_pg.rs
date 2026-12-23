@@ -217,7 +217,11 @@ fn signal_graph(marker: &str, timeout: Option<Duration>) -> Graph {
             model(&n1, vec![]),
             Node {
                 id: gate.clone(),
-                kind: NodeKind::AwaitSignal { timeout, key: None },
+                kind: NodeKind::AwaitSignal {
+                    timeout,
+                    key: None,
+                    approvers: None,
+                },
                 deps: vec![orchestrator_core::Dep::hard(n1.0.clone())],
             },
             model(&n2, vec![orchestrator_core::Dep::hard(gate.0.clone())]),
@@ -275,6 +279,7 @@ fn gate_graph(marker: &str, timeout: Option<Duration>) -> Graph {
                         },
                     ],
                     timeout,
+                    approvers: None,
                 },
                 deps: vec![orchestrator_core::Dep::hard(n1.0.clone())],
             },
@@ -395,6 +400,7 @@ fn human_agent_graph(marker: &str) -> Graph {
                     agent: orchestrator_core::AgentRef("reviewer".into()),
                     input: serde_json::json!(REVIEWER_TASK),
                     phase: None,
+                    approvers: None,
                 },
                 deps: vec![orchestrator_core::Dep::hard(n1.0.clone())],
             },
@@ -483,6 +489,7 @@ fn human_loop_gate_graph(marker: &str) -> Graph {
                                 stops: true,
                             },
                         ],
+                        approvers: None,
                     },
                     max_iters: 3,
                     budget_micro_usd: None,
@@ -595,6 +602,7 @@ fn usage(total: u32) -> TokenUsage {
         input_tokens: total / 2,
         output_tokens: total - total / 2,
         total_tokens: total,
+        ..Default::default()
     }
 }
 
@@ -1634,6 +1642,7 @@ async fn a_confirm_before_run_tool_call_is_approved_by_an_operator_and_runs_in_a
                 agent: orchestrator_core::AgentRef("deployer".into()),
                 input: serde_json::json!("ship it"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],

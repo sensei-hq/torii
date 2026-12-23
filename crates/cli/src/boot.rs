@@ -1761,6 +1761,7 @@ mod tests {
                 kind: orchestrator_core::NodeKind::AwaitSignal {
                     timeout: None,
                     key: None,
+                    approvers: None,
                 },
                 deps: vec![],
             }],
@@ -2220,6 +2221,7 @@ mod tests {
                 kind: orchestrator_core::NodeKind::AwaitSignal {
                     timeout: None,
                     key: None,
+                    approvers: None,
                 },
                 deps: vec![],
             }],

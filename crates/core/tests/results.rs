@@ -72,6 +72,7 @@ async fn a_completed_runs_outputs_come_back_inline_cas_failed_and_skipped() {
         version: "v1".into(),
         budget: None,
         money_budget: None,
+        issuer: None,
     })
     .await;
     f.append(JournalEvent::NodeFailed {

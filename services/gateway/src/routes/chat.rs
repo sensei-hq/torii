@@ -112,6 +112,22 @@ fn estimate_input_tokens(req: &ChatRequest) -> u32 {
     (chars / 4).min(u32::MAX as usize) as u32
 }
 
+/// Refuse a request the engine would refuse for its addressing, before anything is spent.
+///
+/// gateway v0.17.0 refuses `chain` + `model` without a `router` (a chain selects its own
+/// model, so the model beside it could never be the one priced and billed). `/v1/chat`
+/// never sets a `router`, so naming both is always refused — as the caller's 400, not as the
+/// 502 an engine refusal after the budget reserve would become.
+fn check_addressing(req: &ChatRequest) -> Result<(), (StatusCode, String)> {
+    if req.chain.is_some() && req.model.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "send either `chain` or `model`, not both: a chain selects its own model".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Builds the engine request and returns the total number of redactions applied
 /// across the messages + system prompt (a C6 governance signal). `mask` is the
 /// workspace's DLP posture (Settings → "PII & tenant masking"); when off, content
@@ -157,6 +173,9 @@ fn build_inference_request(
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            // gateway v0.17.0 (gh#203): no prompt caching, no provider thinking.
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         // MIG-2 (v0.4.6): AUTH context + panel/consensus addressing. None ⇒ no
@@ -175,6 +194,11 @@ fn build_inference_request(
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        // gateway v0.17.0: no ledger session/project, and a candidate without a
+        // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
+        session_id: None,
+        project_id: None,
+        credential_policy: Default::default(),
     };
     (ireq, redactions)
 }
@@ -397,7 +421,8 @@ pub(crate) fn build_trace(
         // the response, and this trace is what `GET /v1/requests/{id}/trace` serves — the
         // "why this model" answer. Defaulting to None here would compile and silently drop
         // it, leaving the trace looking complete while the explanation is gone.
-        routing: resp.routing.clone(),
+        // gateway v0.17.0 boxes the decision on the response; the trace keeps it unboxed.
+        routing: resp.routing.as_deref().cloned(),
         created_at: recorded_at,
         // gh#37: where the call was served — the successful attempt's recorded location.
         location: torii_core::metering::served_location(&resp.attempts),
@@ -438,6 +463,7 @@ pub async fn post_chat(
     if req.tools.as_deref() == Some("auto") {
         return post_chat_with_tools(&claims, &state, &req).await;
     }
+    check_addressing(&req)?;
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
@@ -545,6 +571,13 @@ pub async fn post_chat(
             fallback_sequence: resp.attempts.len() as u8,
             recorded_at: Utc::now(),
             run_id: None,
+            // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            credential_source: None,
+            caller_id: None,
+            cost_basis: None,
+            charged_usd_micros: None,
+            reservations: Vec::new(),
         };
 
         let store = PgGatewayStore {
@@ -666,6 +699,9 @@ pub async fn post_chat_stream(
     State(state): State<SharedState>,
     Json(req): Json<ChatRequest>,
 ) -> Response {
+    if let Err((code, msg)) = check_addressing(&req) {
+        return error_response(code, &msg);
+    }
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
@@ -773,6 +809,13 @@ pub async fn post_chat_stream(
                         fallback_sequence: resp.attempts.len() as u8,
                         recorded_at,
                         run_id: None,
+                        // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+                        // source, caller attribution, cost basis and hold settlement are not carried yet.
+                        credential_source: None,
+                        caller_id: None,
+                        cost_basis: None,
+                        charged_usd_micros: None,
+                        reservations: Vec::new(),
                     };
 
                     let store = PgGatewayStore {
@@ -1015,6 +1058,9 @@ impl ModelTurn for GatewayModelTurn<'_> {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                // gateway v0.17.0 (gh#203): no prompt caching, no provider thinking.
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -1026,6 +1072,11 @@ impl ModelTurn for GatewayModelTurn<'_> {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            // gateway v0.17.0: no ledger session/project, and a candidate without a
+            // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
+            session_id: None,
+            project_id: None,
+            credential_policy: Default::default(),
         };
         inject_tenant_credentials(self.state, Some(self.tenant), &mut ireq).await;
 
@@ -1093,6 +1144,13 @@ impl ModelTurn for GatewayModelTurn<'_> {
             fallback_sequence: resp.attempts.len() as u8,
             recorded_at: Utc::now(),
             run_id: None,
+            // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            credential_source: None,
+            caller_id: None,
+            cost_basis: None,
+            charged_usd_micros: None,
+            reservations: Vec::new(),
         };
         if store.insert_inference_call(&call).await.is_ok() {
             let stored_trace = build_trace(
@@ -1195,12 +1253,13 @@ mod tests {
                 error: error.map(|e| e.to_string()),
                 fallback_triggered,
                 location: None,
+                credential_source: None,
             }
         }
 
         let resp = InferenceResponse {
             decisions: None,
-            routing: Some(decision.clone()),
+            routing: Some(Box::new(decision.clone())),
             success: true,
             content: Some("hi".into()),
             embeddings: None,
@@ -1213,6 +1272,9 @@ mod tests {
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            attribution: None,
+            finish_reason: None,
+            reranked: None,
             attempts: vec![
                 attempt(
                     1,
@@ -1255,6 +1317,130 @@ mod tests {
         // the winning hop is the local fallback that actually answered.
         assert_eq!(stored.trace.attempts[1].adapter, "ollama");
         assert_eq!(stored.trace.attempts[1].status, AttemptStatus::Success);
+    }
+
+    // gateway v0.17.0 refuses `chain` + `model` without a `router` as `InvalidRequest`, which
+    // the route would otherwise report as a 502 "upstream provider error" after reserving
+    // budget. It is the caller's request that is wrong: a 400 that says so, before any spend.
+    #[test]
+    fn a_chain_and_a_model_together_are_refused_as_a_bad_request() {
+        let mut both = req_with("hi");
+        both.chain = Some("chat".into());
+        both.model = Some("claude-sonnet-4-5".into());
+        let (code, msg) = check_addressing(&both).expect_err("chain + model must be refused");
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(
+            msg.contains("chain") && msg.contains("model"),
+            "the message must name the conflict: {msg}"
+        );
+
+        let mut chain_only = req_with("hi");
+        chain_only.chain = Some("chat".into());
+        assert!(check_addressing(&chain_only).is_ok());
+        let mut model_only = req_with("hi");
+        model_only.model = Some("claude-sonnet-4-5".into());
+        assert!(check_addressing(&model_only).is_ok());
+        assert!(check_addressing(&req_with("hi")).is_ok());
+    }
+
+    /// A state whose pool reaches no database: every query fails, so a hold can never be taken,
+    /// and any fail-closed DB step (model enablement, the budget reserve) answers 500. A 400 from
+    /// a handler on this state therefore proves the addressing check ran before all of them.
+    fn unreachable_db_state() -> SharedState {
+        use gateway::adapters::AdapterRegistry;
+        use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+        use std::sync::Arc;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgresql://postgres:postgres@127.0.0.1:1/postgres")
+            .expect("a lazy pool never connects up front");
+        let gateway = Arc::new(gateway::Gateway::new(
+            Default::default(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        ));
+        let embedder: Arc<dyn crate::rag::embed::Embedder> = Arc::new(
+            crate::rag::embed::EngineEmbedder::new(gateway.clone(), "embedding".into()),
+        );
+        let object_store: Arc<dyn crate::rag::storage::ObjectStore> = Arc::new(
+            crate::rag::storage::SupabaseStorage::new("http://127.0.0.1:1", "", "documents"),
+        );
+        let ingestor = Arc::new(crate::rag::ingest::Ingestor {
+            pool: pool.clone(),
+            store: crate::rag::store::DocStore::new(pool.clone()),
+            storage: object_store.clone(),
+            parser: Arc::new(crate::rag::parse::DefaultParser),
+            chunker: Arc::new(crate::rag::chunk::StructuralChunker),
+            embedder: embedder.clone(),
+            redactor: crate::redact::Redactor,
+            embed_model: "mxbai-embed-large".into(),
+        });
+        let retriever: Arc<dyn crate::rag::retrieve::RetrievalEngine> = Arc::new(
+            crate::rag::retrieve::HybridRetriever::new(pool.clone(), embedder),
+        );
+        Arc::new(crate::state::AppState {
+            pool,
+            gateway,
+            jwks: tokio::sync::RwLock::new(jsonwebtoken::jwk::JwkSet { keys: Vec::new() }),
+            tenant_keys: crate::state::TenantKeyCache::new(None),
+            object_store,
+            ingestor,
+            retriever,
+        })
+    }
+
+    fn tenant_claims() -> Claims {
+        Claims {
+            sub: Uuid::new_v4().to_string(),
+            tenant_id: Some(Uuid::new_v4()),
+            role_ids: Vec::new(),
+            claims_version: 0,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        }
+    }
+
+    fn chain_and_model() -> ChatRequest {
+        let mut req = req_with("hi");
+        req.chain = Some("chat".into());
+        req.model = Some("claude-sonnet-4-5".into());
+        req
+    }
+
+    // The addressing refusal is wired into /v1/chat ahead of everything that touches the
+    // database: governance, the budget reserve and the engine. Deleting the call, or moving it
+    // below any of them, turns this 400 into a 500 (the unreachable DB fails closed).
+    #[tokio::test]
+    async fn post_chat_refuses_chain_and_model_before_any_budget_hold() {
+        let err = post_chat(
+            Extension(tenant_claims()),
+            State(unreachable_db_state()),
+            Json(chain_and_model()),
+        )
+        .await
+        .expect_err("chain + model must be refused");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{}", err.1);
+        assert!(err.1.contains("either `chain` or `model`"), "{}", err.1);
+    }
+
+    // The same for /v1/chat/stream: a synchronous 400, the stream never opened, no hold taken.
+    #[tokio::test]
+    async fn post_chat_stream_refuses_chain_and_model_before_any_budget_hold() {
+        let res = post_chat_stream(
+            Extension(tenant_claims()),
+            State(unreachable_db_state()),
+            Json(chain_and_model()),
+        )
+        .await;
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .expect("an error body");
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("either `chain` or `model`"), "{body}");
     }
 
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from

@@ -163,6 +163,7 @@ async fn a_runs_model_call_lands_in_the_ledger_attributed_to_its_run() {
         input_tokens: 12,
         output_tokens: 3,
         total_tokens: 15,
+        ..Default::default()
     }))
     .await;
     let gateway = Arc::new(gateway.with_store(Arc::new(PgGatewayStore {

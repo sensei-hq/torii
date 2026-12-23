@@ -142,6 +142,8 @@ pub(crate) fn build_routers(rows: &[RouterRow]) -> HashMap<String, RouterConfig>
                     // catalog.routers has no config jsonb; timeout deferred to Task 5.
                     timeout_ms: None,
                     headers: parse_headers(&r.default_headers_json),
+                    // gateway v0.17.0: the router id names its adapter kind, as before.
+                    adapter: None,
                 },
             )
         })
@@ -187,6 +189,8 @@ pub(crate) fn build_models(rows: &[ModelRow]) -> HashMap<String, ModelConfig> {
                     per_request: m.cost_per_request,
                     // catalog.model_endpoints carries no cached-input rate yet.
                     cached_input_per_1k: None,
+                    // gateway v0.17.0: nor a cache-write rate — cache writes stay unpriced.
+                    cache_write_per_1k: None,
                 }),
                 // MIG-2 (v0.4.6): model lineage for panel `distinct_by: family`.
                 // None ⇒ the model id is its own family (fine until panels are used).

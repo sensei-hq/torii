@@ -1577,6 +1577,8 @@ pub async fn signal(
                 // Already redacted, above — the value checked against the cap and the
                 // value written are the same bytes.
                 payload,
+                // gateway v0.17.0 (#193): no principal is recorded for an operator delivery yet.
+                actor: None,
             },
         )
         .await
@@ -2883,6 +2885,7 @@ pub(crate) mod tests {
                     version: "v1".into(),
                     budget: Some(TokenBudget { total_tokens: cap }),
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -3266,6 +3269,7 @@ pub(crate) mod tests {
                     version: "v1".into(),
                     budget: None,
                     money_budget: cap.map(|total_micro_usd| MoneyBudget { total_micro_usd }),
+                    issuer: None,
                 },
             )
             .await
@@ -4348,6 +4352,7 @@ pub(crate) mod tests {
                 kind: orchestrator_core::NodeKind::AwaitSignal {
                     timeout: None,
                     key: None,
+                    approvers: None,
                 },
                 deps: vec![],
             }],
@@ -4715,7 +4720,9 @@ pub(crate) mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|(_, e)| match e {
-                JournalEvent::SignalReceived { node: n, payload } if &n == node => Some(payload),
+                JournalEvent::SignalReceived {
+                    node: n, payload, ..
+                } if &n == node => Some(payload),
                 _ => None,
             })
             .collect()
@@ -4800,6 +4807,7 @@ pub(crate) mod tests {
             JournalEvent::SignalReceived {
                 node: gate(),
                 payload: approved(),
+                actor: None,
             },
         )
         .await
@@ -6129,6 +6137,7 @@ pub(crate) mod tests {
             JournalEvent::SignalReceived {
                 node: gate(),
                 payload: approved(),
+                actor: None,
             },
         )
         .await
@@ -7479,6 +7488,7 @@ pub(crate) mod tests {
                     version: "v1".into(),
                     budget: None,
                     money_budget: None,
+                    issuer: None,
                 },
             )
             .await
@@ -7522,7 +7532,9 @@ pub(crate) mod tests {
         let payload = events
             .iter()
             .find_map(|(_, e)| match e {
-                JournalEvent::SignalReceived { node, payload } if node == &gate() => Some(payload),
+                JournalEvent::SignalReceived { node, payload, .. } if node == &gate() => {
+                    Some(payload)
+                }
                 _ => None,
             })
             .expect("the delivery is durable");
@@ -8140,6 +8152,7 @@ pub(crate) mod tests {
             JournalEvent::SignalReceived {
                 node: done.clone(),
                 payload: approved(),
+                actor: None,
             },
         )
         .await

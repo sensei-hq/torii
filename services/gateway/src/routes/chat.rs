@@ -1772,4 +1772,144 @@ mod tests {
         let (_, off) = build_inference_request(&req_with(secret), false, true);
         assert_eq!(off, 0, "masking off must not redact");
     }
+
+    /// Onboard a fresh owner through `/rpc/orgs/create` on `state`; returns (tenant, owner).
+    async fn onboarded_org(state: &SharedState) -> (Uuid, Uuid) {
+        let actor = Uuid::new_v4();
+        sqlx::query("insert into core.profiles (id) values ($1)")
+            .bind(actor)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let claims = Claims {
+            sub: actor.to_string(),
+            tenant_id: None,
+            role_ids: Vec::new(),
+            claims_version: 0,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        };
+        let res = crate::routes::rpc::orgs_create(
+            Extension(claims),
+            State(state.clone()),
+            Json(crate::routes::rpc::CreateOrg {
+                name: format!("Allowance Org {actor}"),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let tenant =
+            sqlx::query_scalar("select tenant_id from core.memberships where profile_id=$1")
+                .bind(actor)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        (tenant, actor)
+    }
+
+    /// Remove an org from [`onboarded_org`]; its audit rows are append-only, so the cascade runs
+    /// with triggers off (superuser test role).
+    async fn drop_org(pool: &sqlx::PgPool, tenant: Uuid, actor: Uuid) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("delete from core.profiles where id = $1")
+            .bind(actor)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("delete from core.tenants where id = $1")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    fn owner_claims(tenant: Uuid, actor: Uuid) -> Claims {
+        Claims {
+            sub: actor.to_string(),
+            tenant_id: Some(tenant),
+            role_ids: Vec::new(),
+            claims_version: 1,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        }
+    }
+
+    /// The operator's provider keys serve a tenant only within its platform allowance. A new org
+    /// (allowance $0, no credential of its own) on a router the operator allows is refused with
+    /// the remedy, and the provider is never called; with an allowance it is served.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn operator_keys_serve_a_tenant_only_within_its_platform_allowance() {
+        use crate::keys::tests::{calls, engine, CLOUD};
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect DATABASE_URL");
+        let (gw, policy, seen) = engine(&[CLOUD], &crate::keys::OperatorKeyAllowance::All).await;
+        let state = crate::state::test_state(
+            pool.clone(),
+            std::sync::Arc::new(gw),
+            policy,
+            crate::state::TenantKeyCache::new(None),
+            false,
+        );
+        let (tenant, actor) = onboarded_org(&state).await;
+        // Budget is not what this is about: give the org's own root budget room.
+        sqlx::query("update governance.nodes set cap_amount = 10 where tenant_id = $1")
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let chain_req = || {
+            let mut req = req_with("hi");
+            req.chain = Some("chat".into());
+            req
+        };
+
+        let refused = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state.clone()),
+            Json(chain_req()),
+        )
+        .await;
+        let calls_at_zero = calls(&seen, CLOUD);
+
+        sqlx::query("update governance.platform_allowances set amount = 1 where tenant_id = $1")
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let served = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state.clone()),
+            Json(chain_req()),
+        )
+        .await;
+        let reserved: f64 = sqlx::query_scalar(
+            "select reserved_amount::float8 from governance.platform_allowances where tenant_id=$1",
+        )
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        drop_org(&pool, tenant, actor).await;
+
+        let (code, body) = refused.expect_err("a $0 allowance must not be served on operator keys");
+        assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("platform_allowance_exhausted"), "{body}");
+        assert_eq!(calls_at_zero, 0, "the provider must not be called");
+
+        let served = served.expect("within the allowance the operator key serves the call");
+        assert_eq!(served.0.content, "ok");
+        assert_eq!(calls(&seen, CLOUD), 1);
+        assert_eq!(reserved, 0.0, "the call's hold must be settled");
+    }
 }

@@ -295,7 +295,7 @@ fn attempts_of(err: &GatewayError) -> &[Attempt] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gateway::adapters::capability::{ChatModel, Model};
     use gateway::adapters::AdapterRegistry;
@@ -310,7 +310,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    const CLOUD: &str = "cloud";
+    pub(crate) const CLOUD: &str = "cloud";
     const OTHER: &str = "other";
     const LOCAL: &str = "local";
 
@@ -452,13 +452,13 @@ mod tests {
         }
     }
 
-    type Seen = (Arc<AtomicUsize>, Arc<Mutex<Vec<Option<String>>>>);
+    pub(crate) type Seen = (Arc<AtomicUsize>, Arc<Mutex<Vec<Option<String>>>>);
 
     /// Build the engine the way `main` does: apply the allowance to the loaded config, then
     /// resolve operator keys through the (allowance-filtered) env map. The resolver stands in
     /// for the process environment, which holds an operator key for every router it is asked
     /// about.
-    async fn engine(
+    pub(crate) async fn engine(
         chain: &[&str],
         allowance: &OperatorKeyAllowance,
     ) -> (Gateway, TenantRouterPolicy, HashMap<&'static str, Seen>) {
@@ -491,7 +491,7 @@ mod tests {
         (gw, policy, seen)
     }
 
-    fn calls(seen: &HashMap<&'static str, Seen>, router: &str) -> usize {
+    pub(crate) fn calls(seen: &HashMap<&'static str, Seen>, router: &str) -> usize {
         seen[router].0.load(Ordering::SeqCst)
     }
 

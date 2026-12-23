@@ -11,18 +11,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use gateway::store::{CallStatus, GatewayStore, InferenceCall};
 use gateway::types::{
     capability::Capability,
-    config::{FallbackChainConfig, GatewayConfig},
+    config::{FallbackChainConfig, GatewayConfig, ModelPricing},
     request::{InferenceRequest, Payload},
 };
 #[cfg(test)]
 use sha2::{Digest, Sha256};
-
 use uuid::Uuid;
 
 use super::{RagError, EMBED_DIM};
 use crate::state::TenantKeyCache;
+use crate::store::PgGatewayStore;
 
 /// Produces embeddings for a batch of texts. Output dimensionality is the fixed [`EMBED_DIM`]
 /// contract, enforced by [`validate_dims`] — not a per-embedder property.
@@ -44,12 +45,14 @@ pub struct EmbedCaller {
 }
 
 /// The embedding chain the gateway serves RAG with, once checked against the catalog at boot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct EmbedChain {
     /// The chain name (`TORII_EMBED_CHAIN`).
     pub name: String,
     /// The one model every step of the chain runs — recorded on each ingested document.
     pub model: String,
+    /// That model's catalog pricing, which sizes each embedding's budget hold.
+    pub pricing: Option<ModelPricing>,
 }
 
 /// Check a configured embedding chain against the `vector(1024)` contract. Ready only when the
@@ -91,6 +94,7 @@ pub fn check_embed_chain(
         Some(&d) if d == EMBED_DIM as i64 => Ok(EmbedChain {
             name: name.to_string(),
             model,
+            pricing: None,
         }),
         Some(&d) => Err(format!(
             "embedding model '{model}' (chain '{name}') declares output_dim {d}, \
@@ -126,7 +130,12 @@ pub async fn resolve_embed_chain(
     .fetch_all(pool)
     .await
     .map_err(|e| format!("embedding chain '{name}': catalog lookup failed: {e}"))?;
-    check_embed_chain(name, chain, &rows.into_iter().collect())
+    let mut ready = check_embed_chain(name, chain, &rows.into_iter().collect())?;
+    ready.pricing = config
+        .models
+        .get(&ready.model)
+        .and_then(|m| m.pricing.clone());
+    Ok(ready)
 }
 
 /// Validate a single embedding row's dimensionality (fail-closed).
@@ -246,19 +255,35 @@ impl Embedder for EngineEmbedder {
         if texts.is_empty() {
             return Ok(vec![]);
         }
-        let _ = (caller.tenant, caller.subject, &self.pool, &self.keys);
-        let chain = match &self.chain {
-            Ok(c) => c.name.clone(),
-            Err(reason) => return Err(RagError::Embed(reason.clone())),
-        };
-        // Config-driven: the named embedding chain binds the 1024-dim model (mxbai-embed-large),
-        // whether that is an in-process embedded adapter (feature `embed-local`) or a cloud/ollama
-        // model — no-hardcoded-ops. allow_fallback walks the chain's circuit-broken alternates.
-        let req = InferenceRequest {
+        // No chain passed the boot check ⇒ fail at once with its reason (a 503 on the routes, a
+        // `failed` status_reason on ingest) — never a silent empty retrieval.
+        let chain = self
+            .chain
+            .as_ref()
+            .map_err(|reason| RagError::Unavailable(reason.clone()))?;
+
+        // 1. Budget (fail-closed, like every metered call): the caller's node, and a hold sized
+        //    from the chain model's own input price over a pessimistic token count.
+        let node = crate::budgets::resolve_node(&self.pool, caller.tenant, caller.subject)
+            .await
+            .map_err(budget_error)?;
+        let hold = crate::budgets::reserve(
+            &self.pool,
+            caller.tenant,
+            node,
+            reserve_usd(chain, texts),
+            None,
+        )
+        .await
+        .map_err(budget_error)?;
+
+        // 2. The embedding, on the chain (config-driven — no-hardcoded-ops), served on the
+        //    caller tenant's BYOK credentials where it has them.
+        let mut req = InferenceRequest {
             capability: Capability::TextEmbed,
             model: None,
             router: None,
-            chain: Some(chain),
+            chain: Some(chain.name.clone()),
             payload: Payload::Embed {
                 texts: texts.to_vec(),
             },
@@ -266,6 +291,7 @@ impl Embedder for EngineEmbedder {
             auth: None,
             panel: None,
             consensus: None,
+            // One model per chain (check_embed_chain), so a fallback stays in one vector space.
             allow_fallback: true,
             credentials: HashMap::new(),
             // SP-ROUTE-1: embeddings follow the chain's own order.
@@ -278,17 +304,106 @@ impl Embedder for EngineEmbedder {
             project_id: None,
             credential_policy: Default::default(),
         };
-        let resp = self
-            .gw
-            .execute(&req)
-            .await
-            .map_err(|e| RagError::Embed(e.to_string()))?;
+        crate::state::apply_tenant_credentials(&self.keys, caller.tenant, &mut req).await;
+        let start = std::time::Instant::now();
+        let resp = match self.gw.execute(&req).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = crate::budgets::release(&self.pool, caller.tenant, hold).await;
+                return Err(RagError::Embed(e.to_string()));
+            }
+        };
+
+        // 3. Commit what the engine charged (its one costing rule), and record the call on the
+        //    ledger attributed to the caller's node — an embedding IS inference.
+        let cost = resp.actual_cost.as_ref().map(|c| c.total_cost);
+        let charged = resp
+            .attribution
+            .as_ref()
+            .map(|a| a.charged_usd_micros as f64 / 1_000_000.0)
+            .or(cost)
+            .unwrap_or(0.0);
+        if let Err(e) = crate::budgets::commit(&self.pool, caller.tenant, hold, charged).await {
+            tracing::warn!("rag embed: budget commit failed (spend not recorded on node): {e}");
+        }
+        let call = InferenceCall {
+            id: resp
+                .attribution
+                .as_ref()
+                .map(|a| a.call_id)
+                .unwrap_or_else(Uuid::new_v4),
+            session_id: None,
+            project_id: None,
+            subject_id: Some(node),
+            tier: Some("embedding".to_string()),
+            capability: Capability::TextEmbed,
+            chain_id: Some(chain.name.clone()),
+            adapter: resp
+                .attempts
+                .last()
+                .map(|a| a.adapter.clone())
+                .unwrap_or_else(|| "unknown".to_string()),
+            model: resp.model.clone().unwrap_or_else(|| chain.model.clone()),
+            api_model_id: resp.attempts.last().map(|a| a.api_model_id.clone()),
+            input_tokens: resp.usage.as_ref().map(|u| u.input_tokens),
+            output_tokens: resp.usage.as_ref().map(|u| u.output_tokens),
+            cost_usd: cost.unwrap_or(charged),
+            cost_estimated: resp.estimated_cost.as_ref().map(|e| e.estimated),
+            duration_ms: start.elapsed().as_millis() as u64,
+            status: if resp.success {
+                CallStatus::Success
+            } else {
+                CallStatus::Failed
+            },
+            error_type: None,
+            fallback_sequence: resp.attempts.len().min(u8::MAX as usize) as u8,
+            recorded_at: chrono::Utc::now(),
+            run_id: None,
+            credential_source: resp.attribution.as_ref().and_then(|a| a.credential_source),
+            caller_id: Some(caller.subject),
+            cost_basis: resp.attribution.as_ref().map(|a| a.cost_basis),
+            charged_usd_micros: resp.attribution.as_ref().map(|a| a.charged_usd_micros),
+            reservations: vec![hold],
+        };
+        let store = PgGatewayStore {
+            pool: self.pool.clone(),
+            tenant_id: caller.tenant,
+        };
+        if let Err(e) = store.insert_inference_call(&call).await {
+            tracing::warn!("rag embed: ledger write failed: {e}");
+        }
+
         let rows = resp
             .embeddings
             .ok_or_else(|| RagError::Embed("engine returned no embeddings".into()))?;
         // THE enforcement point — the crate reads model output shape at runtime + does no check.
         validate_dims(&rows)?;
         Ok(rows)
+    }
+}
+
+/// A budget refusal as a RAG error: no node or no headroom is the caller's budget (a 402);
+/// a database fault is a database fault.
+fn budget_error(e: crate::budgets::BudgetError) -> RagError {
+    match e {
+        crate::budgets::BudgetError::NoNode => {
+            RagError::Budget("no budget node for caller — access denied".into())
+        }
+        crate::budgets::BudgetError::Exceeded => {
+            RagError::Budget("budget cap reached — embedding refused".into())
+        }
+        crate::budgets::BudgetError::Db(e) => RagError::Db(e),
+    }
+}
+
+/// The hold for embedding `texts` on `chain`: a pessimistic token count (a byte in three, plus
+/// one per text — above any tokenizer's real count for text) at the chain model's input price,
+/// plus its per-request fee. An unpriced model reserves the conservative worst case instead.
+fn reserve_usd(chain: &EmbedChain, texts: &[String]) -> f64 {
+    let tokens: u64 = texts.iter().map(|t| t.len() as u64 / 3 + 1).sum();
+    match &chain.pricing {
+        Some(p) => tokens as f64 / 1000.0 * p.input_per_1k + p.per_request.unwrap_or(0.0),
+        None => crate::budgets::estimate(tokens.min(u32::MAX as u64) as u32, 0),
     }
 }
 
@@ -445,6 +560,13 @@ mod tests {
         Ok(EmbedChain {
             name: "embed-test".into(),
             model: "fake-embed".into(),
+            pricing: Some(ModelPricing {
+                input_per_1k: 0.1,
+                output_per_1k: 0.0,
+                per_request: None,
+                cached_input_per_1k: None,
+                cache_write_per_1k: None,
+            }),
         })
     }
 

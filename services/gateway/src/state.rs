@@ -57,6 +57,37 @@ pub struct AppState {
 
 pub type SharedState = Arc<AppState>;
 
+/// F3 BYOK: overlay `tenant`'s decrypted vault keys onto the request as the per-call
+/// `credentials` override (the engine prefers them over the platform/env key per router).
+/// **Fail-safe** — an empty map or a vault error leaves the request on platform keys; a bad BYOK
+/// setup never denies inference. Shared by chat, Ask, the judge and RAG embeddings.
+pub(crate) async fn apply_tenant_credentials(
+    keys: &TenantKeyCache,
+    tenant: uuid::Uuid,
+    ireq: &mut gateway::types::request::InferenceRequest,
+) {
+    // api_key credentials (raw values → the engine's x-api-key path).
+    match keys.get(tenant).await {
+        Ok(creds) if !creds.is_empty() => ireq.credentials = (*creds).clone(),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("F3: tenant key resolve failed, using platform keys: {e}"),
+    }
+    // OAuth credentials — marked with the kernel `oauth:` prefix so the adapter presents them
+    // as a bearer token. Overlaid on the same map keyed by router name; a router with both an
+    // api_key and an oauth credential gets the oauth one (the adapter honours the marker).
+    match keys.get_oauth(tenant).await {
+        Ok(oauth) => {
+            for (router, token) in oauth.iter() {
+                ireq.credentials.insert(
+                    router.clone(),
+                    format!("{}{}", gateway::types::credential::OAUTH_PREFIX, token),
+                );
+            }
+        }
+        Err(e) => tracing::warn!("F3: tenant oauth resolve failed, using platform keys: {e}"),
+    }
+}
+
 /// Build the F3 BYOK cache, choosing the KEK source by deployment (`TORII_ENV`, default `dev` —
 /// the same var the rest of the gateway reads):
 ///

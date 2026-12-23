@@ -89,12 +89,18 @@ pub async fn retrieve(
     }
 }
 
-/// The HTTP answer for a failed retrieval. Not yet differentiated: every failure is a 500.
-pub(crate) fn rag_error_response(_e: &RagError) -> (StatusCode, String) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "retrieval failed".to_string(),
-    )
+/// The HTTP answer for a failed retrieval. No embedding chain is a 503 naming the reason (the
+/// operator's to fix — not a silent empty result); no budget is the caller's 402; anything else
+/// is a 500 that leaks no internals.
+pub(crate) fn rag_error_response(e: &RagError) -> (StatusCode, String) {
+    match e {
+        RagError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        RagError::Budget(_) => (StatusCode::PAYMENT_REQUIRED, e.to_string()),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "retrieval failed".to_string(),
+        ),
+    }
 }
 
 /// `GET /v1/spaces/{space_id}/retrieval-config` — capability `doc.read`. Returns the resolved

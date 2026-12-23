@@ -218,12 +218,16 @@ async fn main() -> anyhow::Result<()> {
             gateway.clone(),
             pool.clone(),
             tenant_keys.clone(),
-            embed_chain,
+            embed_chain.clone(),
         ));
     let object_store: Arc<dyn crate::rag::storage::ObjectStore> =
         Arc::new(crate::rag::storage::SupabaseStorage::from_env());
-    let embed_model =
-        std::env::var("TORII_EMBED_MODEL").unwrap_or_else(|_| "mxbai-embed-large".into());
+    // The model recorded on each document is the one the checked chain runs — never a separate
+    // setting that could drift from what actually embedded it.
+    let embed_model = embed_chain
+        .as_ref()
+        .map(|c| c.model.clone())
+        .unwrap_or_else(|_| "unavailable".into());
     let ingestor = Arc::new(crate::rag::ingest::Ingestor {
         pool: pool.clone(),
         store: crate::rag::store::DocStore::new(pool.clone()),

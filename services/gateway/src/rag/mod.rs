@@ -45,6 +45,12 @@ pub enum RagError {
     Unsupported(&'static str),
     #[error("embed: {0}")]
     Embed(String),
+    /// No embedding chain passed the boot check — carries the operator-facing reason.
+    #[error("embedding unavailable: {0}")]
+    Unavailable(String),
+    /// The caller has no budget node, or no headroom under a hard cap, for the embedding.
+    #[error("budget: {0}")]
+    Budget(String),
     #[error("embedding dim {got} != expected {expected}")]
     Dim { expected: usize, got: usize },
     #[error("storage: {0}")]

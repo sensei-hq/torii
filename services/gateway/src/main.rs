@@ -23,6 +23,7 @@ use gateway::adapters::AdapterRegistry;
 use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use gateway::Gateway;
 
+mod allowance; // §12 (c): what a self-serve org starts with (finite root budget)
 mod analytics; // O2: analytics query builders (group_by → denormalized column; window/bucket)
 mod apikeys; // H2: API-key generation + argon2 hash/verify (identity-bound)
 mod auth;
@@ -225,6 +226,10 @@ async fn main() -> anyhow::Result<()> {
         crate::rag::retrieve::HybridRetriever::new(pool.clone(), embedder.clone()),
     );
 
+    // §12 (c): the finite root budget a self-serve org is created with (operator setting).
+    let new_org = allowance::NewOrgDefaults::from_env();
+    tracing::info!("{new_org}");
+
     let state: SharedState = Arc::new(AppState {
         pool,
         gateway,
@@ -232,6 +237,7 @@ async fn main() -> anyhow::Result<()> {
         tenant_keys,
         byok_enabled,
         router_policy,
+        new_org,
         object_store,
         ingestor,
         retriever,

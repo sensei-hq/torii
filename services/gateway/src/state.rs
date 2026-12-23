@@ -53,6 +53,8 @@ pub struct AppState {
     /// Which routers a tenant may be served on only with a credential of its own (the
     /// operator-key allowance, `crate::keys`). Applied per request by `inject_tenant_credentials`.
     pub router_policy: crate::keys::TenantRouterPolicy,
+    /// What `POST /rpc/orgs/create` seeds a new self-serve org with (`crate::allowance`).
+    pub new_org: crate::allowance::NewOrgDefaults,
     /// C5 RAG · object storage for document originals + derived artifacts (signed upload/download).
     pub object_store: Arc<dyn crate::rag::storage::ObjectStore>,
     /// C5 RAG · ingestion orchestrator (parse → redact-at-rest → chunk → embed → index), spawned
@@ -151,6 +153,7 @@ pub(crate) fn test_state(
         tenant_keys,
         byok_enabled,
         router_policy,
+        new_org: Default::default(),
         object_store,
         ingestor,
         retriever,

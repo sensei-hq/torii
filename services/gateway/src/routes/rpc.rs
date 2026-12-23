@@ -1587,7 +1587,8 @@ async fn insert_tenant_dedup_slug(
 
 /// `POST /rpc/orgs/create` — self-service org creation for a TENANT-LESS caller (no capability
 /// gate). One transaction: create the tenant, make the caller its `owner`, seed the fail-closed
-/// budget org-root, bump claims_version. Rejects a caller who already has a tenant.
+/// budget org-root with the operator's finite default cap (`state.new_org`, DECISIONS §12 (c)),
+/// bump claims_version. Rejects a caller who already has a tenant.
 pub async fn orgs_create(
     Extension(claims): Extension<Claims>,
     State(state): State<SharedState>,
@@ -1666,7 +1667,8 @@ pub async fn orgs_create(
         .execute(&mut *tx)
         .await?;
         // §D Phase 5: seed the org tree root — unit_levels (0-4) + org_units root (level 0) + its
-        // uncapped hard governance.nodes cap (id == org_unit_id, DC-1). Fail-closed C1 needs this root.
+        // hard governance.nodes cap (id == org_unit_id, DC-1). Fail-closed C1 needs this root. The
+        // cap is finite — the operator's new-org default — never NULL (uncapped).
         sqlx::query(
             "insert into core.unit_levels (tenant_id, level, label) \
              select $1, v.level, v.label \
@@ -1686,10 +1688,11 @@ pub async fn orgs_create(
         .await?;
         sqlx::query(
             "insert into governance.nodes (tenant_id, id, org_unit_id, cap_amount, enforcement, modified_by) \
-             values ($1, $2, $2, null, 'hard', $3)",
+             values ($1, $2, $2, $3::numeric, 'hard', $4)",
         )
         .bind(tenant)
         .bind(org_unit)
+        .bind(state.new_org.root_cap_usd)
         .bind(actor.to_string())
         .execute(&mut *tx)
         .await?;

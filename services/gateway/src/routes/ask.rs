@@ -287,7 +287,7 @@ pub async fn ask(
     };
     let start = Instant::now();
     let estimate = crate::budgets::estimate(input_est, max_tokens);
-    let exec = execute_tenant_call(&state, tenant, &mut ireq, &mut creds, estimate).await;
+    let exec = execute_tenant_call(&state, &claims, tenant, &mut ireq, &mut creds, estimate).await;
     let duration_ms = start.elapsed().as_millis() as u64;
     let resp = match exec {
         Ok(r) => r,

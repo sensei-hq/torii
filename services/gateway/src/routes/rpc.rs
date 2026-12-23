@@ -1880,20 +1880,43 @@ pub(crate) async fn audit(
     target_type: &str,
     target_id: Option<Uuid>,
 ) {
+    audit_data(
+        state,
+        tenant,
+        Some(actor),
+        action,
+        target_type,
+        target_id,
+        json!({}),
+    )
+    .await;
+}
+
+/// [`audit`] with the event's `data` and an optional actor (`None` = system).
+pub(crate) async fn audit_data(
+    state: &SharedState,
+    tenant: Uuid,
+    actor: Option<Uuid>,
+    action: &str,
+    target_type: &str,
+    target_id: Option<Uuid>,
+    data: serde_json::Value,
+) {
     if let Err(e) = sqlx::query(
-        "insert into audit.audit_events (tenant_id, actor_id, action, target_type, target_id) \
-         values ($1, $2, $3, $4, $5)",
+        "insert into audit.audit_events (tenant_id, actor_id, action, target_type, target_id, data) \
+         values ($1, $2, $3, $4, $5, $6)",
     )
     .bind(tenant)
     .bind(actor)
     .bind(action)
     .bind(target_type)
     .bind(target_id)
+    .bind(data)
     .execute(&state.pool)
     .await
     {
         tracing::error!(
-            %actor, action, %tenant, error = %e,
+            ?actor, action, %tenant, error = %e,
             "AUDIT WRITE FAILED — privileged mutation committed without its audit row"
         );
     }

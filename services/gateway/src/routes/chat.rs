@@ -386,10 +386,13 @@ pub(crate) async fn inject_tenant_credentials(
 /// (DECISIONS §12 (c)). When the request could reach a router on an operator key, its
 /// worst-case `estimate` is reserved against the allowance first; if the allowance cannot cover
 /// it (or cannot be read), those routers are excluded and `creds` records why, so a refusal
-/// names the remedy. The hold is settled with the cost the operator key actually served.
-/// Every tenant call path runs through here, after [`inject_tenant_credentials`].
+/// names the remedy. The hold is settled with the cost the operator key actually served. A call
+/// refused for want of a usable provider is recorded in the tenant's audit log
+/// (`inference.refused`, with the [`refusal_code`] as `data.code`). Every tenant call path runs
+/// through here, after [`inject_tenant_credentials`].
 pub(crate) async fn execute_tenant_call(
     state: &SharedState,
+    claims: &Claims,
     tenant: Uuid,
     ireq: &mut InferenceRequest,
     creds: &mut TenantCredentials,
@@ -424,6 +427,18 @@ pub(crate) async fn execute_tenant_call(
         if let Err(e) = crate::allowance::settle(&state.pool, tenant, reserved, spent).await {
             tracing::error!(?e, "chat: platform allowance settle failed");
         }
+    }
+    if let Some(code) = result.as_ref().err().and_then(|e| refusal_code(e, creds)) {
+        crate::routes::rpc::audit_data(
+            state,
+            tenant,
+            Uuid::parse_str(&claims.sub).ok(),
+            "inference.refused",
+            "tenant",
+            Some(tenant),
+            serde_json::json!({ "code": code }),
+        )
+        .await;
     }
     result
 }
@@ -584,47 +599,65 @@ fn error_response(code: StatusCode, msg: &str) -> Response {
 /// (DECISIONS §12 (c)) — unless its own credentials could not be read, which is a typed 503
 /// `credential_service_unavailable` (connecting a provider would not help); anything else is a
 /// 502 that discloses no upstream/provider internals (the caller logs the error server-side).
+/// A tenant whose platform allowance could not cover the call on the operator's key gets a typed
+/// 403 `platform_allowance_exhausted` with the same remedy.
 pub(crate) fn engine_error(
     e: &gateway::types::error::GatewayError,
     creds: &TenantCredentials,
 ) -> (StatusCode, String) {
-    if crate::keys::is_provider_not_connected(e, creds.excluded) {
-        if creds.allowance_exhausted {
-            return (
-                StatusCode::FORBIDDEN,
-                serde_json::json!({
-                    "error": "This workspace's platform allowance is used up. Connect a provider \
-                              (your own API key) in Connections, then retry.",
-                    "code": "platform_allowance_exhausted",
-                })
-                .to_string(),
-            );
-        }
-        if creds.lookup != CredentialLookup::Resolved {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                serde_json::json!({
-                    "error": "Your workspace's provider credentials can't be used right now. \
-                              Retry shortly; if this persists, contact your administrator.",
-                    "code": "credential_service_unavailable",
-                })
-                .to_string(),
-            );
-        }
-        return (
+    let (status, error) = match refusal_code(e, creds) {
+        Some(code @ "credential_service_unavailable") => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": "Your workspace's provider credentials can't be used right now. \
+                          Retry shortly; if this persists, contact your administrator.",
+                "code": code,
+            }),
+        ),
+        Some(code @ "platform_allowance_exhausted") => (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "This workspace's platform allowance is used up. Connect a provider \
+                          (your own API key) in Connections, then retry.",
+                "code": code,
+            }),
+        ),
+        Some(code) => (
             StatusCode::FORBIDDEN,
             serde_json::json!({
                 "error": "No provider is connected for this workspace. Connect a provider \
                           (your own API key) in Connections, then retry.",
-                "code": "provider_not_connected",
-            })
-            .to_string(),
-        );
+                "code": code,
+            }),
+        ),
+        None => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "upstream provider error".to_string(),
+            )
+        }
+    };
+    (status, error.to_string())
+}
+
+/// Why an engine failure is the tenant's to resolve rather than a provider outage, as the typed
+/// code [`engine_error`] answers with — `None` for anything else. Credentials that could not be
+/// read come first (connecting a provider would not help), then a spent platform allowance,
+/// then no provider connected.
+fn refusal_code(
+    e: &gateway::types::error::GatewayError,
+    creds: &TenantCredentials,
+) -> Option<&'static str> {
+    if !crate::keys::is_provider_not_connected(e, creds.excluded) {
+        return None;
     }
-    (
-        StatusCode::BAD_GATEWAY,
-        "upstream provider error".to_string(),
-    )
+    Some(if creds.lookup != CredentialLookup::Resolved {
+        "credential_service_unavailable"
+    } else if creds.allowance_exhausted {
+        "platform_allowance_exhausted"
+    } else {
+        "provider_not_connected"
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -659,7 +692,7 @@ pub async fn post_chat(
 
     let start = Instant::now();
     let estimate = crate::budgets::estimate(input_est, max_tokens);
-    let exec = execute_tenant_call(&state, tenant, &mut ireq, &mut creds, estimate).await;
+    let exec = execute_tenant_call(&state, &claims, tenant, &mut ireq, &mut creds, estimate).await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
     let resp = match exec {
@@ -905,7 +938,7 @@ pub async fn post_chat_stream(
     tokio::spawn(async move {
         let start = Instant::now();
         let estimate = crate::budgets::estimate(input_est, max_tokens);
-        match execute_tenant_call(&state, tenant, &mut ireq, &mut creds, estimate).await {
+        match execute_tenant_call(&state, &claims, tenant, &mut ireq, &mut creds, estimate).await {
             Ok(resp) => {
                 // C4 governance: redact the model's OUTPUT before it streams to the client
                 // (parity with post_chat), honoring the workspace masking posture.
@@ -1279,8 +1312,15 @@ impl ModelTurn for GatewayModelTurn<'_> {
 
         let start = Instant::now();
         let estimate = crate::budgets::estimate(input_est, self.max_tokens);
-        let exec =
-            execute_tenant_call(self.state, self.tenant, &mut ireq, &mut creds, estimate).await;
+        let exec = execute_tenant_call(
+            self.state,
+            self.claims,
+            self.tenant,
+            &mut ireq,
+            &mut creds,
+            estimate,
+        )
+        .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let resp = match exec {
             Ok(r) => r,
@@ -1941,7 +1981,7 @@ mod tests {
             std::sync::Arc::new(gw),
             policy,
             crate::state::TenantKeyCache::new(None),
-            false,
+            true, // tenant credentials enabled; this tenant has none
         );
         let (tenant, actor) = onboarded_org(&state).await;
         // Budget is not what this is about: give the org's own root budget room.
@@ -2019,7 +2059,7 @@ mod tests {
                 std::sync::Arc::new(gw),
                 policy,
                 crate::state::TenantKeyCache::new(None),
-                false,
+                true, // tenant credentials enabled; this tenant has none
             );
             let (tenant, actor) = onboarded_org(&state).await;
             sqlx::query("update governance.nodes set cap_amount = 10 where tenant_id = $1")

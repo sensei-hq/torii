@@ -37,6 +37,7 @@ mod quality; // C6: quality-signal capture (one implicit batch per inference cal
 mod rag; // C5: RAG ingestion pipeline + hybrid retrieval (docs/plans/C5-rag-backend-build-plan.md)
 mod redact; // C4: secret/PII redaction (DLP, §2 W5)
 mod routes;
+mod shutdown; // graceful drain on SIGTERM/SIGINT so in-flight budget holds settle
 mod siem; // O1: background audit → SIEM streamer (per-tenant cursor, at-least-once)
 mod state;
 mod store;
@@ -441,7 +442,13 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(format!("{}:{}", host, port)).await?;
     tracing::info!("torii-gateway listening on {}:{}", host, port);
-    axum::serve(listener, app).await?;
+    shutdown::serve_until(
+        listener,
+        app,
+        std::future::pending::<()>(),
+        std::time::Duration::ZERO,
+    )
+    .await?;
 
     Ok(())
 }

@@ -3,7 +3,14 @@
 	// goes through orgTreeState → the gateway RPC → a re-read (no optimistic fabrication).
 	import Self from './BudgetTreeNode.svelte'
 	import { orgTreeState as s } from './org-tree-state.svelte'
-	import { allocOf, nodePct, toneForPct, isOverAllocated, countDescendants } from './org-tree'
+	import {
+		allocOf,
+		nodePct,
+		toneForPct,
+		isOverAllocated,
+		countDescendants,
+		periodWindowLabel
+	} from './org-tree'
 
 	/** @type {{ node: import('./org-tree').TreeNode }} */
 	let { node } = $props()
@@ -17,6 +24,7 @@
 	const over = $derived(isOverAllocated(node))
 	const expanded = $derived(s.isExpanded(node.id))
 	const barPct = $derived(Math.min(100, pct))
+	const periodWindow = $derived(periodWindowLabel(node))
 
 	const PERIODS = /** @type {const} */ ([
 		['daily', 'D'],
@@ -97,6 +105,11 @@
 			/>
 			<div class="flex items-baseline gap-2 pl-1">
 				<span class="font-mono text-xs uppercase tracking-wider text-ink-mute">{node.kind}</span>
+				{#if periodWindow}
+					<span class="font-mono text-xs text-ink-faint" title="Current budget period"
+						>{periodWindow}</span
+					>
+				{/if}
 				{#if kids}
 					<span class="font-mono text-xs {over ? 'text-danger' : 'text-ink-faint'}"
 						>alloc {money0(alloc)}/{money0(node.cap_amount)}{over ? ' · over' : ''}</span

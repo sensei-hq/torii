@@ -128,8 +128,8 @@ impl TenantRouterPolicy {
     /// credential for (`ireq.credentials`, filled from the vault first), those that need no
     /// key, and those the operator allowance covers. Every other key-requiring router is added
     /// to the request's `routing.ignore` list, so the engine never selects it. A request with
-    /// nothing to exclude is left untouched.
-    pub fn restrict(&self, ireq: &mut InferenceRequest) {
+    /// nothing to exclude is left untouched. Returns whether any router was excluded.
+    pub fn restrict(&self, ireq: &mut InferenceRequest) -> bool {
         let excluded: Vec<String> = self
             .requires_tenant_credential
             .iter()
@@ -137,7 +137,7 @@ impl TenantRouterPolicy {
             .cloned()
             .collect();
         if excluded.is_empty() {
-            return;
+            return false;
         }
         let ignore = ireq
             .routing
@@ -149,6 +149,7 @@ impl TenantRouterPolicy {
                 ignore.routers.push(router);
             }
         }
+        true
     }
 }
 
@@ -230,18 +231,18 @@ pub fn boot_summary(
 /// Whether an engine failure means the tenant has no credential for any router that could have
 /// served the request — the caller's to fix by connecting a provider, not a provider outage.
 ///
-/// True when selection admitted nothing and a candidate was excluded by
-/// [`TenantRouterPolicy::restrict`] (`/v1/chat` carries no caller routing preferences, so an
-/// exclusion there is this policy's), or when the engine itself asks for a credential.
-pub fn is_provider_not_connected(err: &GatewayError) -> bool {
+/// `excluded` is what [`TenantRouterPolicy::restrict`] returned for the request. True when
+/// selection admitted nothing and a candidate was excluded by that policy, or when the engine
+/// itself asks for a credential.
+pub fn is_provider_not_connected(err: &GatewayError, excluded: bool) -> bool {
     match err {
         GatewayError::AllGated {
             human_action: Some(HumanAction::ProvideCredential),
             ..
         } => true,
         GatewayError::NoCandidates { skipped, .. } => {
-            let excluded = SkipReason::ExcludedByPolicy.to_string();
-            skipped.iter().any(|s| s.ends_with(&excluded))
+            let by_policy = SkipReason::ExcludedByPolicy.to_string();
+            excluded && skipped.iter().any(|s| s.ends_with(&by_policy))
         }
         _ => false,
     }
@@ -583,11 +584,11 @@ mod tests {
     async fn a_tenant_without_a_credential_never_reaches_a_key_requiring_router() {
         let (gw, policy, seen) = engine(&[CLOUD, OTHER], &OperatorKeyAllowance::None).await;
         let mut req = chat_request();
-        policy.restrict(&mut req);
+        let excluded = policy.restrict(&mut req);
 
         let err = gw.execute(&req).await.expect_err("nothing is servable");
 
-        assert!(is_provider_not_connected(&err), "{err}");
+        assert!(is_provider_not_connected(&err, excluded), "{err}");
         assert_eq!(calls(&seen, CLOUD), 0);
         assert_eq!(calls(&seen, OTHER), 0);
     }
@@ -728,15 +729,21 @@ mod tests {
 
     #[test]
     fn only_a_credential_shortfall_reads_as_provider_not_connected() {
-        assert!(!is_provider_not_connected(&GatewayError::NoCandidates {
-            capability: Capability::TextChat,
-            skipped: vec!["cloud:cloud-model — router disabled".into()],
-        }));
-        assert!(!is_provider_not_connected(&GatewayError::Timeout {
-            adapter: CLOUD.into(),
-            model: "cloud-model".into(),
-            duration_ms: 1,
-        }));
+        assert!(!is_provider_not_connected(
+            &GatewayError::NoCandidates {
+                capability: Capability::TextChat,
+                skipped: vec!["cloud:cloud-model — router disabled".into()],
+            },
+            true
+        ));
+        assert!(!is_provider_not_connected(
+            &GatewayError::Timeout {
+                adapter: CLOUD.into(),
+                model: "cloud-model".into(),
+                duration_ms: 1,
+            },
+            true
+        ));
     }
 
     /// Captures everything the gateway logs while it runs, so a test can scan it.

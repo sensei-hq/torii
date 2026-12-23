@@ -370,11 +370,21 @@ pub(crate) async fn inject_tenant_credentials(
     state: &SharedState,
     tenant: Option<Uuid>,
     ireq: &mut InferenceRequest,
-) {
+) -> TenantCredentials {
     if let Some(tenant) = tenant {
         overlay_tenant_credentials(state, tenant, ireq).await;
     }
-    state.router_policy.restrict(ireq);
+    TenantCredentials {
+        excluded: state.router_policy.restrict(ireq),
+    }
+}
+
+/// What resolving a tenant's credentials found for one request — the context [`engine_error`]
+/// needs to answer an engine failure with the right remedy.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TenantCredentials {
+    /// Whether the operator-key policy excluded any router from the request.
+    pub excluded: bool,
 }
 
 /// The vault half of [`inject_tenant_credentials`]: the tenant's api_key and OAuth credentials,
@@ -468,8 +478,11 @@ fn error_response(code: StatusCode, msg: &str) -> Response {
 /// that could serve the request gets a typed 403 `provider_not_connected` naming the remedy
 /// (DECISIONS §12 (c)); anything else is a 502 that discloses no upstream/provider internals
 /// (the caller logs the error server-side).
-pub(crate) fn engine_error(e: &gateway::types::error::GatewayError) -> (StatusCode, String) {
-    if crate::keys::is_provider_not_connected(e) {
+pub(crate) fn engine_error(
+    e: &gateway::types::error::GatewayError,
+    creds: &TenantCredentials,
+) -> (StatusCode, String) {
+    if crate::keys::is_provider_not_connected(e, creds.excluded) {
         return (
             StatusCode::FORBIDDEN,
             serde_json::json!({
@@ -504,7 +517,7 @@ pub async fn post_chat(
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
-    inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
+    let creds = inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
     let max_tokens = req.max_tokens.unwrap_or(1024);
     let input_est = estimate_input_tokens(&req);
 
@@ -527,7 +540,7 @@ pub async fn post_chat(
             let _ = crate::budgets::release(&state.pool, tenant, hold).await;
             // Don't disclose upstream/provider internals to the client — log server-side.
             tracing::error!("chat: gateway execute error: {}", e);
-            return Err(engine_error(&e));
+            return Err(engine_error(&e, &creds));
         }
     };
 
@@ -739,7 +752,7 @@ pub async fn post_chat_stream(
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
-    inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
+    let creds = inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
     let max_tokens = req.max_tokens.unwrap_or(1024);
     let input_est = estimate_input_tokens(&req);
 
@@ -894,7 +907,7 @@ pub async fn post_chat_stream(
                 // Don't disclose upstream/provider internals to the client — log server-side.
                 tracing::error!("chat/stream: gateway execute error: {}", e);
                 // A typed refusal is already a JSON object; an outage message gets wrapped.
-                let (code, body) = engine_error(&e);
+                let (code, body) = engine_error(&e, &creds);
                 let event = if code.is_client_error() {
                     format!("event: error\ndata: {body}\n\n").into_bytes()
                 } else {
@@ -1127,7 +1140,7 @@ impl ModelTurn for GatewayModelTurn<'_> {
             project_id: None,
             credential_policy: Default::default(),
         };
-        inject_tenant_credentials(self.state, Some(self.tenant), &mut ireq).await;
+        let creds = inject_tenant_credentials(self.state, Some(self.tenant), &mut ireq).await;
 
         // Per-turn budget reserve (D6: one metered call per turn).
         let (_t, node, hold) = reserve_budget(self.state, self.claims, input_est, self.max_tokens)
@@ -1141,8 +1154,9 @@ impl ModelTurn for GatewayModelTurn<'_> {
             Ok(r) => r,
             Err(e) => {
                 let _ = crate::budgets::release(&self.state.pool, self.tenant, hold).await;
-                if crate::keys::is_provider_not_connected(&e) {
-                    *self.refusal.lock().unwrap() = Some(engine_error(&e));
+                let answer = engine_error(&e, &creds);
+                if answer.0 != StatusCode::BAD_GATEWAY {
+                    *self.refusal.lock().unwrap() = Some(answer);
                 }
                 return Err(tools::ToolError::Transport(format!("engine: {e}")));
             }
@@ -1530,7 +1544,8 @@ mod tests {
         let state = unreachable_db_state_with(anthropic_requires_a_credential());
         let (mut ireq, _) = build_inference_request(&req_with("hi"), true, true);
 
-        inject_tenant_credentials(&state, Some(Uuid::new_v4()), &mut ireq).await;
+        let creds = inject_tenant_credentials(&state, Some(Uuid::new_v4()), &mut ireq).await;
+        assert!(creds.excluded);
 
         let ignored = ireq
             .routing
@@ -1551,7 +1566,8 @@ mod tests {
             attempts_detail: vec![],
             attribution: None,
         };
-        let (code, body) = engine_error(&shortfall);
+        let excluded = TenantCredentials { excluded: true };
+        let (code, body) = engine_error(&shortfall, &excluded);
         assert_eq!(code, StatusCode::FORBIDDEN);
         let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
         assert_eq!(body["code"], "provider_not_connected");
@@ -1568,7 +1584,7 @@ mod tests {
             model: "claude-sonnet-4-5".into(),
             duration_ms: 1,
         };
-        assert_eq!(engine_error(&outage).0, StatusCode::BAD_GATEWAY);
+        assert_eq!(engine_error(&outage, &excluded).0, StatusCode::BAD_GATEWAY);
     }
 
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from

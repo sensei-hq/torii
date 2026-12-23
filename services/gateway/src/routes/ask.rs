@@ -278,7 +278,7 @@ pub async fn ask(
         project_id: None,
         credential_policy: Default::default(),
     };
-    inject_tenant_credentials(&state, Some(tenant), &mut ireq).await;
+    let creds = inject_tenant_credentials(&state, Some(tenant), &mut ireq).await;
 
     // 3. Budget reserve → generate → commit (fail-closed reserve; release on error).
     let (_t, node, hold) = match reserve_budget(&state, &claims, input_est, max_tokens).await {
@@ -293,7 +293,7 @@ pub async fn ask(
         Err(e) => {
             let _ = crate::budgets::release(&state.pool, tenant, hold).await;
             tracing::error!("ask: gateway execute error: {e}");
-            return engine_error(&e).into_response();
+            return engine_error(&e, &creds).into_response();
         }
     };
 

@@ -20,6 +20,14 @@ begin
    for update;
   if not found then return; end if;
 
+  -- Lock the whole path in id order — the order budget_reserve and run admission/settle take it —
+  -- before anything else touches a node, so a commit and a reserve on one path queue rather than
+  -- deadlock (rolling over the due nodes first would lock them out of order).
+  perform 1 from governance.nodes
+   where tenant_id = p_tenant and id = any(v_path)
+   order by id
+   for update;
+
   -- A node whose period has ended starts a new one first, so the spend lands in the period it is
   -- committed in and a closed period's archived spend is final.
   perform governance.roll_budget_periods(p_tenant, v_path);

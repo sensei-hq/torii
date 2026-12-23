@@ -56,9 +56,10 @@ begin
     raise exception 'budget node % not found', p_node using errcode = 'no_data_found';
   end if;
 
-  -- Lock the whole path FOR UPDATE (serializes racers).
+  -- Lock the whole path FOR UPDATE, in id order (serializes racers; every path lock takes this order).
   perform 1 from governance.nodes
    where tenant_id = p_tenant and id = any(v_path)
+   order by id
    for update;
 
   -- A node whose period has ended starts a new one before its headroom is checked (spend archived,

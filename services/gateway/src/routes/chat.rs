@@ -363,19 +363,21 @@ pub(crate) async fn auto_fallback_enabled(state: &SharedState, tenant: Option<Uu
 /// per-call `credentials` override (the engine presents them for their routers), then restrict
 /// the request to the routers the tenant can be served on ([`crate::keys::TenantRouterPolicy`]):
 /// those it has a credential for, keyless ones, and ones the operator allowance covers. No
-/// tenant, an empty map, or a vault error leaves the request with no tenant credentials, so a
-/// key-requiring router outside the allowance is never selected — the call answers "connect a
-/// provider" ([`engine_error`]) rather than running on the operator's key.
+/// tenant, an empty map, a vault error, or tenant credentials disabled leaves the request with
+/// no tenant credentials, so a key-requiring router outside the allowance is never selected —
+/// the call is refused ([`engine_error`]) rather than run on the operator's key.
 pub(crate) async fn inject_tenant_credentials(
     state: &SharedState,
     tenant: Option<Uuid>,
     ireq: &mut InferenceRequest,
 ) -> TenantCredentials {
-    if let Some(tenant) = tenant {
-        overlay_tenant_credentials(state, tenant, ireq).await;
-    }
+    let lookup = match tenant {
+        Some(tenant) => overlay_tenant_credentials(state, tenant, ireq).await,
+        None => CredentialLookup::Resolved,
+    };
     TenantCredentials {
         excluded: state.router_policy.restrict(ireq),
+        lookup,
     }
 }
 
@@ -385,20 +387,41 @@ pub(crate) async fn inject_tenant_credentials(
 pub(crate) struct TenantCredentials {
     /// Whether the operator-key policy excluded any router from the request.
     pub excluded: bool,
+    /// Whether the tenant's own credentials could be read.
+    pub lookup: CredentialLookup,
+}
+
+/// The outcome of reading a tenant's own credentials from the vault.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CredentialLookup {
+    /// Read (possibly none stored).
+    #[default]
+    Resolved,
+    /// The vault failed to read or decrypt them.
+    StoreError,
+    /// Tenant credentials are disabled on this instance (no KEK).
+    Disabled,
 }
 
 /// The vault half of [`inject_tenant_credentials`]: the tenant's api_key and OAuth credentials,
-/// keyed by router name.
+/// keyed by router name. Reports whether they could be read.
 async fn overlay_tenant_credentials(
     state: &SharedState,
     tenant: Uuid,
     ireq: &mut InferenceRequest,
-) {
+) -> CredentialLookup {
+    if !state.byok_enabled {
+        return CredentialLookup::Disabled;
+    }
+    let mut lookup = CredentialLookup::Resolved;
     // api_key credentials (raw values → the engine's x-api-key path).
     match state.tenant_keys.get(tenant).await {
         Ok(creds) if !creds.is_empty() => ireq.credentials = (*creds).clone(),
         Ok(_) => {}
-        Err(e) => tracing::warn!("F3: tenant key resolve failed, no tenant credentials: {e}"),
+        Err(e) => {
+            tracing::warn!("F3: tenant key resolve failed, no tenant credentials: {e}");
+            lookup = CredentialLookup::StoreError;
+        }
     }
     // OAuth credentials — marked with the kernel `oauth:` prefix so the adapter presents them
     // as a bearer token. Overlaid on the same map keyed by router name; a router with both an
@@ -412,8 +435,12 @@ async fn overlay_tenant_credentials(
                 );
             }
         }
-        Err(e) => tracing::warn!("F3: tenant oauth resolve failed, no oauth credentials: {e}"),
+        Err(e) => {
+            tracing::warn!("F3: tenant oauth resolve failed, no oauth credentials: {e}");
+            lookup = CredentialLookup::StoreError;
+        }
     }
+    lookup
 }
 
 /// Snapshot the engine's routing decision as an `ExecutionTrace` for the ledger, linked to
@@ -476,13 +503,25 @@ fn error_response(code: StatusCode, msg: &str) -> Response {
 
 /// The client-facing answer for an engine failure. A tenant with no credential for any router
 /// that could serve the request gets a typed 403 `provider_not_connected` naming the remedy
-/// (DECISIONS §12 (c)); anything else is a 502 that discloses no upstream/provider internals
-/// (the caller logs the error server-side).
+/// (DECISIONS §12 (c)) — unless its own credentials could not be read, which is a typed 503
+/// `credential_service_unavailable` (connecting a provider would not help); anything else is a
+/// 502 that discloses no upstream/provider internals (the caller logs the error server-side).
 pub(crate) fn engine_error(
     e: &gateway::types::error::GatewayError,
     creds: &TenantCredentials,
 ) -> (StatusCode, String) {
     if crate::keys::is_provider_not_connected(e, creds.excluded) {
+        if creds.lookup != CredentialLookup::Resolved {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({
+                    "error": "Your workspace's provider credentials can't be used right now. \
+                              Retry shortly; if this persists, contact your administrator.",
+                    "code": "credential_service_unavailable",
+                })
+                .to_string(),
+            );
+        }
         return (
             StatusCode::FORBIDDEN,
             serde_json::json!({
@@ -908,7 +947,7 @@ pub async fn post_chat_stream(
                 tracing::error!("chat/stream: gateway execute error: {}", e);
                 // A typed refusal is already a JSON object; an outage message gets wrapped.
                 let (code, body) = engine_error(&e, &creds);
-                let event = if code.is_client_error() {
+                let event = if code != StatusCode::BAD_GATEWAY {
                     format!("event: error\ndata: {body}\n\n").into_bytes()
                 } else {
                     sse_error(&body)
@@ -1418,13 +1457,26 @@ mod tests {
 
     /// [`unreachable_db_state`] with the given operator-key policy.
     fn unreachable_db_state_with(router_policy: crate::keys::TenantRouterPolicy) -> SharedState {
-        unreachable_db_state_with_keys(router_policy, crate::state::TenantKeyCache::new(None))
+        unreachable_db_state_from(
+            router_policy,
+            crate::state::TenantKeyCache::new(None),
+            false,
+        )
     }
 
-    /// [`unreachable_db_state`] with the given operator-key policy and tenant credential cache.
+    /// [`unreachable_db_state`] with the given operator-key policy and, enabled, this tenant
+    /// credential cache.
     fn unreachable_db_state_with_keys(
         router_policy: crate::keys::TenantRouterPolicy,
         tenant_keys: crate::state::TenantKeyCache,
+    ) -> SharedState {
+        unreachable_db_state_from(router_policy, tenant_keys, true)
+    }
+
+    fn unreachable_db_state_from(
+        router_policy: crate::keys::TenantRouterPolicy,
+        tenant_keys: crate::state::TenantKeyCache,
+        byok_enabled: bool,
     ) -> SharedState {
         use gateway::adapters::AdapterRegistry;
         use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
@@ -1463,6 +1515,7 @@ mod tests {
             gateway,
             jwks: tokio::sync::RwLock::new(jsonwebtoken::jwk::JwkSet { keys: Vec::new() }),
             tenant_keys,
+            byok_enabled,
             router_policy,
             object_store,
             ingestor,
@@ -1574,7 +1627,10 @@ mod tests {
             attempts_detail: vec![],
             attribution: None,
         };
-        let excluded = TenantCredentials { excluded: true };
+        let excluded = TenantCredentials {
+            excluded: true,
+            ..Default::default()
+        };
         let (code, body) = engine_error(&shortfall, &excluded);
         assert_eq!(code, StatusCode::FORBIDDEN);
         let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");

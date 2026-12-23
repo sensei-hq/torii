@@ -47,6 +47,9 @@ pub struct AppState {
     /// `get` returns an empty map, so tenants are served only on keyless and operator-allowed
     /// routers (see `router_policy`).
     pub tenant_keys: TenantKeyCache,
+    /// Whether tenant credentials are enabled on this instance (a KEK resolved at boot). Off,
+    /// `tenant_keys` holds no vault and a tenant's connected providers cannot be used.
+    pub byok_enabled: bool,
     /// Which routers a tenant may be served on only with a credential of its own (the
     /// operator-key allowance, `crate::keys`). Applied per request by `inject_tenant_credentials`.
     pub router_policy: crate::keys::TenantRouterPolicy,
@@ -71,11 +74,16 @@ pub type SharedState = Arc<AppState>;
 ///
 /// Any failure (missing/invalid KEK, unreadable vault secret) disables BYOK without failing
 /// startup: the cache is built with no vault, so keyless and operator-allowed routers still serve
-/// and every other router answers "connect a provider".
-pub async fn build_tenant_key_cache(pool: PgPool) -> TenantKeyCache {
+/// and every other router answers "credential service unavailable". Returns the cache and whether
+/// BYOK is enabled.
+pub async fn build_tenant_key_cache(pool: PgPool) -> (TenantKeyCache, bool) {
     let env = std::env::var("TORII_ENV").unwrap_or_else(|_| "dev".to_string());
     let kek = resolve_kek(&pool, &env).await;
-    TenantKeyCache::new(kek.map(|k| Vault::new(k, PostgresVaultStore::new(pool))))
+    let enabled = kek.is_some();
+    (
+        TenantKeyCache::new(kek.map(|k| Vault::new(k, PostgresVaultStore::new(pool)))),
+        enabled,
+    )
 }
 
 /// Resolve the KEK provider for the deployment, or `None` (BYOK disabled) on any failure.

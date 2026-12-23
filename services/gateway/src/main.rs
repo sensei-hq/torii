@@ -194,9 +194,9 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // F3 BYOK: build the per-tenant credential cache from the env KEK. An absent/invalid KEK
-    // ⇒ BYOK disabled: tenants have no credentials of their own, so only keyless and
+    // ⇒ BYOK disabled: tenants' own credentials cannot be used, so only keyless and
     // operator-allowed routers serve — the gateway still starts.
-    let tenant_keys = crate::state::build_tenant_key_cache(pool.clone()).await;
+    let (tenant_keys, byok_enabled) = crate::state::build_tenant_key_cache(pool.clone()).await;
 
     // C5 RAG wiring — config-driven, no-hardcoded-ops (chain / model / bucket from env):
     //   embedder  → the sensei engine over a named embedding chain (mock↔prod seam),
@@ -230,6 +230,7 @@ async fn main() -> anyhow::Result<()> {
         gateway,
         jwks: RwLock::new(jwks),
         tenant_keys,
+        byok_enabled,
         router_policy,
         object_store,
         ingestor,

@@ -76,3 +76,143 @@ begin;
   end $$;
 rollback;
 \echo 'BUDGET PRECISION TEST PASSED'
+
+\echo '== C3 org-tree shape: one root per tenant, root fixed, no cycles =='
+begin;
+  -- The platform tenant already has its seeded org root (seed_rework.sql). Hang a dept and a team
+  -- under it, then try every write that would change the tree's shape. Each must be refused by the
+  -- database itself (index/trigger), so every writer — not only /rpc/budgets/upsert-node — is held
+  -- to it, and the tree must be unchanged afterwards.
+  insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by)
+    select '00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000c1',id,1,'Dept',false,'t'
+      from core.org_units where tenant_id='00000000-0000-0000-0000-000000000000' and parent_id is null;
+  insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000c2','b0d0e000-0000-0000-0000-0000000000c1',2,'Team',false,'t');
+  -- a second tenant with its own root (the cross-tenant parent case).
+  insert into core.tenants(id,name,slug,modified_by) values
+    ('b0d0e000-0000-0000-0000-00000000c0de','Other','budget-tree-other','t');
+  insert into core.unit_levels(tenant_id,level,label) values
+    ('b0d0e000-0000-0000-0000-00000000c0de',0,'Organization');
+  insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+    ('b0d0e000-0000-0000-0000-00000000c0de','b0d0e000-0000-0000-0000-0000000000d1',null,0,'OtherOrg',false,'t');
+
+  do $$
+  declare
+    t    constant uuid := '00000000-0000-0000-0000-000000000000';
+    root constant uuid := (select id from core.org_units where tenant_id = '00000000-0000-0000-0000-000000000000' and parent_id is null);
+    dept constant uuid := 'b0d0e000-0000-0000-0000-0000000000c1';
+    team constant uuid := 'b0d0e000-0000-0000-0000-0000000000c2';
+    before_tree text;
+    after_tree  text;
+    refused boolean;
+  begin
+    select string_agg(id::text || '>' || coalesce(parent_id::text, '-'), ',' order by id)
+      into before_tree from core.org_units where tenant_id = t;
+
+    -- 1. a second root in the same tenant
+    begin
+      insert into core.org_units(tenant_id,id,parent_id,level,name,modified_by)
+        values (t,'b0d0e000-0000-0000-0000-0000000000c3',null,0,'Second root','t');
+      raise exception 'FAIL: a tenant accepted a second org root';
+    exception when unique_violation or check_violation then null; end;
+
+    -- 2. a new node that is its own parent
+    begin
+      insert into core.org_units(tenant_id,id,parent_id,level,name,modified_by)
+        values (t,'b0d0e000-0000-0000-0000-0000000000c4','b0d0e000-0000-0000-0000-0000000000c4',2,'Self','t');
+      raise exception 'FAIL: a node was accepted as its own parent (insert)';
+    exception when check_violation then null; end;
+
+    -- 3. re-parent a node under itself
+    begin
+      update core.org_units set parent_id = dept where tenant_id = t and id = dept;
+      raise exception 'FAIL: a node was re-parented under itself';
+    exception when check_violation then null; end;
+
+    -- 4. re-parent a node under its own descendant
+    begin
+      update core.org_units set parent_id = team where tenant_id = t and id = dept;
+      raise exception 'FAIL: a node was re-parented under its own descendant';
+    exception when check_violation then null; end;
+
+    -- 5. re-parent the root (the same statement shape the upsert RPC sends)
+    begin
+      insert into core.org_units(tenant_id,id,parent_id,level,name,modified_by)
+        values (t, root, team, 0, 'Organization', 't')
+      on conflict (tenant_id, id) do update set parent_id = excluded.parent_id;
+      raise exception 'FAIL: the org root was re-parented';
+    exception when check_violation then null; end;
+
+    -- 6. a non-root node turned into a root
+    begin
+      update core.org_units set parent_id = null where tenant_id = t and id = team;
+      raise exception 'FAIL: a non-root node became a root';
+    exception when unique_violation or check_violation then null; end;
+
+    -- 7. a parent from another tenant
+    begin
+      insert into core.org_units(tenant_id,id,parent_id,level,name,modified_by)
+        values (t,'b0d0e000-0000-0000-0000-0000000000c5','b0d0e000-0000-0000-0000-0000000000d1',2,'Foreign','t');
+      raise exception 'FAIL: a node was accepted under another tenant''s parent';
+    exception when foreign_key_violation then null; end;
+
+    select string_agg(id::text || '>' || coalesce(parent_id::text, '-'), ',' order by id)
+      into after_tree from core.org_units where tenant_id = t;
+    if after_tree is distinct from before_tree then
+      raise exception 'FAIL: refused writes changed the tree (% → %)', before_tree, after_tree;
+    end if;
+
+    -- Legitimate edits still work: rename the root in place, and move the team up to the root.
+    update core.org_units set name = 'Renamed' where tenant_id = t and id = root;
+    insert into core.org_units(tenant_id,id,parent_id,level,name,modified_by)
+      values (t, root, null, 0, 'Organization', 't')
+    on conflict (tenant_id, id) do update set parent_id = excluded.parent_id, name = excluded.name;
+    update core.org_units set parent_id = root where tenant_id = t and id = team;
+    if (select parent_id from core.org_units where tenant_id = t and id = team) <> root then
+      raise exception 'FAIL: a valid move was not applied'; end if;
+
+    raise notice 'C3 org-tree shape invariants hold ✓';
+  end $$;
+rollback;
+\echo 'ORG TREE SHAPE TEST PASSED'
+
+\echo '== C3 tree walks terminate on a cyclic org tree =='
+begin;
+  -- Force a cycle past every write guard (triggers and FKs off for this transaction only), then
+  -- prove the ancestor walks still return promptly: budget_reserve refuses with an error, and the
+  -- analytics walk terminates. Without a cycle guard both recurse until the statement times out.
+  set local session_replication_role = replica;
+  insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000e1','b0d0e000-0000-0000-0000-0000000000e2',1,'CycA',false,'t'),
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000e2','b0d0e000-0000-0000-0000-0000000000e1',2,'CycB',false,'t');
+  insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,enforcement,modified_by) values
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000e1','b0d0e000-0000-0000-0000-0000000000e1',100,'hard','t'),
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000e2','b0d0e000-0000-0000-0000-0000000000e2',100,'hard','t');
+  set local session_replication_role = origin;
+  set local statement_timeout = '5s';
+
+  do $$
+  declare unit uuid;
+  begin
+    begin
+      perform public.budget_reserve('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000e2',1);
+      raise exception 'FAIL: budget_reserve accepted a reserve on a cyclic path';
+    exception
+      when query_canceled then
+        raise exception 'FAIL: budget_reserve did not terminate on a cyclic org tree';
+      when others then
+        if sqlerrm like 'FAIL:%' then raise; end if;
+    end;
+
+    begin
+      unit := core.org_unit_ancestor_at_level('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000e2',0);
+    exception when query_canceled then
+      raise exception 'FAIL: org_unit_ancestor_at_level did not terminate on a cyclic org tree';
+    end;
+    if unit is not null then
+      raise exception 'FAIL: a cyclic path resolved to an org root (%)', unit; end if;
+
+    raise notice 'C3 cyclic-tree walks terminate ✓';
+  end $$;
+rollback;
+\echo 'ORG TREE CYCLE TEST PASSED'

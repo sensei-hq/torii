@@ -210,6 +210,64 @@ fn kind_to_level(kind: &str) -> i32 {
     }
 }
 
+/// The upsert-node write. §D Phase 5: fork the old conflated write into core.org_units (structure)
+/// + governance.nodes (cap), atomically. id == org_unit_id (DC-1); level derives from the client's `kind`.
+async fn write_node(
+    pool: &sqlx::PgPool,
+    tenant: Uuid,
+    id: Uuid,
+    actor: Uuid,
+    body: &UpsertNode,
+) -> Result<(), sqlx::Error> {
+    let level = kind_to_level(&body.kind);
+    let is_personal = body.kind == "user";
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "insert into core.org_units \
+           (tenant_id, id, parent_id, level, name, is_personal, modified_by) \
+         values ($1,$2,$3,$4,$5,$6,$7) \
+         on conflict (tenant_id, id) do update set \
+           parent_id = excluded.parent_id, level = excluded.level, name = excluded.name, \
+           is_personal = excluded.is_personal, modified_at = now(), modified_by = excluded.modified_by",
+    )
+    .bind(tenant).bind(id).bind(body.parent_id).bind(level).bind(&body.name)
+    .bind(is_personal).bind(actor.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "insert into governance.nodes \
+           (tenant_id, id, org_unit_id, cap_amount, period, enforcement, \
+            alert_threshold, free_floor_enabled, modified_by) \
+         values ($1,$2,$2,$3, coalesce($4,'monthly')::governance.budget_period, \
+                 coalesce($5,'hard')::governance.enforcement, $6, coalesce($7, true), $8) \
+         on conflict (tenant_id, id) do update set \
+           cap_amount = excluded.cap_amount, period = excluded.period, \
+           enforcement = excluded.enforcement, alert_threshold = excluded.alert_threshold, \
+           free_floor_enabled = excluded.free_floor_enabled, \
+           modified_at = now(), modified_by = excluded.modified_by",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(body.cap_amount)
+    .bind(&body.period)
+    .bind(&body.enforcement)
+    .bind(body.alert_threshold)
+    .bind(body.free_floor_enabled)
+    .bind(actor.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await
+}
+
+/// The client-facing reason when a node write was refused because of the org tree's shape, or
+/// `None` when the error is not the caller's to fix (→ 500).
+fn org_tree_rejection(_e: &sqlx::Error) -> Option<String> {
+    None
+}
+
 /// `POST /rpc/budgets/upsert-node` — capability `budget.write`.
 pub async fn budgets_upsert_node(
     Extension(claims): Extension<Claims>,
@@ -222,49 +280,11 @@ pub async fn budgets_upsert_node(
     };
 
     let id = body.id.unwrap_or_else(Uuid::new_v4);
-    let level = kind_to_level(&body.kind);
-    let is_personal = body.kind == "user";
 
-    // §D Phase 5: fork the old conflated write into core.org_units (structure) + governance.nodes
-    // (cap), atomically. id == org_unit_id (DC-1); level derives from the client's `kind`.
-    let write: Result<(), sqlx::Error> = async {
-        let mut tx = state.pool.begin().await?;
-        sqlx::query(
-            "insert into core.org_units \
-               (tenant_id, id, parent_id, level, name, is_personal, modified_by) \
-             values ($1,$2,$3,$4,$5,$6,$7) \
-             on conflict (tenant_id, id) do update set \
-               parent_id = excluded.parent_id, level = excluded.level, name = excluded.name, \
-               is_personal = excluded.is_personal, modified_at = now(), modified_by = excluded.modified_by",
-        )
-        .bind(tenant).bind(id).bind(body.parent_id).bind(level).bind(&body.name)
-        .bind(is_personal).bind(actor.to_string())
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "insert into governance.nodes \
-               (tenant_id, id, org_unit_id, cap_amount, period, enforcement, \
-                alert_threshold, free_floor_enabled, modified_by) \
-             values ($1,$2,$2,$3, coalesce($4,'monthly')::governance.budget_period, \
-                     coalesce($5,'hard')::governance.enforcement, $6, coalesce($7, true), $8) \
-             on conflict (tenant_id, id) do update set \
-               cap_amount = excluded.cap_amount, period = excluded.period, \
-               enforcement = excluded.enforcement, alert_threshold = excluded.alert_threshold, \
-               free_floor_enabled = excluded.free_floor_enabled, \
-               modified_at = now(), modified_by = excluded.modified_by",
-        )
-        .bind(tenant).bind(id).bind(body.cap_amount).bind(&body.period)
-        .bind(&body.enforcement).bind(body.alert_threshold).bind(body.free_floor_enabled)
-        .bind(actor.to_string())
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await
-    }
-    .await;
-
-    if let Err(e) = write {
+    if let Err(e) = write_node(&state.pool, tenant, id, actor, &body).await {
+        if let Some(msg) = org_tree_rejection(&e) {
+            return (StatusCode::BAD_REQUEST, msg).into_response();
+        }
         tracing::error!("budgets_upsert_node: {e}");
         return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
     }
@@ -2767,6 +2787,124 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    /// `budgets_upsert_node`'s write keeps the org tree well-formed: through the REAL
+    /// `super::write_node`, every shape-changing write (a second root, a self/descendant parent,
+    /// re-parenting the root, turning a node into a root, a parent in another tenant) is refused,
+    /// classified by `super::org_tree_rejection` as the caller's error (→ 400, not 500), and leaves
+    /// the tree unchanged; ordinary edits still apply. DB-gated (needs a DB with the schema).
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322) with the org_units schema"]
+    async fn upsert_node_keeps_org_tree_well_formed() {
+        use super::{org_tree_rejection, write_node, UpsertNode};
+        let pool = pool().await;
+        let actor = Uuid::new_v4();
+        let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
+        for t in [tenant, other] {
+            sqlx::query("insert into core.tenants (id,name,slug,modified_by) values ($1,'tree-shape-test',$2,'test')")
+                .bind(t).bind(format!("tree-shape-{t}")).execute(&pool).await.unwrap();
+            sqlx::query("insert into core.unit_levels (tenant_id,level,label) \
+                         select $1, v.level, v.label from (values (0,'Organization'),(1,'Department'),(2,'Team'),(3,'Personal'),(4,'Service')) as v(level,label)")
+                .bind(t).execute(&pool).await.unwrap();
+        }
+        let node = |parent: Option<Uuid>, kind: &str| UpsertNode {
+            id: None,
+            parent_id: parent,
+            kind: kind.into(),
+            name: kind.into(),
+            cap_amount: None,
+            period: None,
+            enforcement: None,
+            alert_threshold: None,
+            free_floor_enabled: None,
+        };
+        let tree = |t: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+                    "select id, parent_id from core.org_units where tenant_id = $1 order by id",
+                )
+                .bind(t)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        // A fresh tenant's first root, then org → dept → team; plus the other tenant's root.
+        let (root, dept, team, foreign) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        write_node(&pool, tenant, root, actor, &node(None, "org"))
+            .await
+            .unwrap();
+        write_node(&pool, tenant, dept, actor, &node(Some(root), "dept"))
+            .await
+            .unwrap();
+        write_node(&pool, tenant, team, actor, &node(Some(dept), "team"))
+            .await
+            .unwrap();
+        write_node(&pool, other, foreign, actor, &node(None, "org"))
+            .await
+            .unwrap();
+        let before = tree(tenant).await;
+
+        let refused: [(&str, Uuid, Option<Uuid>, &str); 6] = [
+            ("a second root", Uuid::new_v4(), None, "dept"),
+            ("its own parent", dept, Some(dept), "dept"),
+            ("a descendant as parent", dept, Some(team), "dept"),
+            ("re-parenting the root", root, Some(team), "org"),
+            ("a non-root becoming a root", team, None, "team"),
+            (
+                "a parent in another tenant",
+                Uuid::new_v4(),
+                Some(foreign),
+                "team",
+            ),
+        ];
+        for (case, id, parent, kind) in refused {
+            let err = write_node(&pool, tenant, id, actor, &node(parent, kind))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{case}: the write was accepted"));
+            assert!(
+                org_tree_rejection(&err).is_some(),
+                "{case}: refused but not classified as a client error (would be a 500): {err}"
+            );
+        }
+        assert_eq!(
+            tree(tenant).await,
+            before,
+            "refused writes changed the tree"
+        );
+
+        // Ordinary edits still apply: rename the root in place, move the team up to the root.
+        write_node(&pool, tenant, root, actor, &node(None, "org"))
+            .await
+            .unwrap();
+        write_node(&pool, tenant, team, actor, &node(Some(root), "team"))
+            .await
+            .unwrap();
+        let moved: Option<Uuid> =
+            sqlx::query_scalar("select parent_id from core.org_units where tenant_id=$1 and id=$2")
+                .bind(tenant)
+                .bind(team)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(moved, Some(root), "a valid move was not applied");
+
+        for t in [tenant, other] {
+            sqlx::query("delete from core.tenants where id=$1")
+                .bind(t)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
     }
 
     /// `orgs_create`'s DB contract end-to-end: the seeding transaction and — the regression

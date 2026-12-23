@@ -54,6 +54,18 @@ begin;
       raise exception 'FAIL budget: member could UPDATE governance.nodes.cap_amount';
     exception when insufficient_privilege then null; end;
 
+    -- 2b. Org-tree reshaping: re-parent / add an org_unit → DENIED (SELECT-only). The tree's shape
+    -- decides which caps a call is checked against, so only the gateway (service_role) writes it.
+    begin
+      update core.org_units set parent_id = null;
+      raise exception 'FAIL org-tree: member could UPDATE core.org_units.parent_id';
+    exception when insufficient_privilege then null; end;
+    begin
+      insert into core.org_units(tenant_id, parent_id, level, name)
+        values ('00000000-0000-0000-0000-000000000000', null, 0, 'Second root');
+      raise exception 'FAIL org-tree: member could INSERT core.org_units';
+    exception when insufficient_privilege then null; end;
+
     -- 3. Confidential self-join: INSERT space_members → DENIED (SELECT-only).
     begin
       insert into public.space_members(tenant_id, space_id, profile_id)

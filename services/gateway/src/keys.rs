@@ -1,24 +1,184 @@
-//! Provider key resolution for gateway routers.
+//! Provider credential policy for gateway routers.
 //!
-//! Resolves each router's `api_key_env` (the env-var name stored in
-//! `RouterConfig`) to a live key value via `std::env::var` at call time.
+//! A key-requiring router can be served on one of two credentials:
 //!
-//! The `GatewayConfig` already carries the env-var name per router
-//! (populated by `torii_core::config::build_routers` from `catalog.routers.api_key_env_var`).
-//! This module bridges that name to the actual secret present in the process
-//! environment so `Gateway::refresh_router_keys` can inject it.
+//! - the **tenant's own** (BYOK, F3), decrypted per request from the credential vault and
+//!   passed to the engine as the per-call `credentials` override
+//!   (`routes::chat::inject_tenant_credentials`);
+//! - the **operator's** provider key, read from the env var the router's `api_key_env`
+//!   names (populated by `torii_core::config::build_routers` from
+//!   `catalog.routers.api_key_env_var`).
 //!
-//! # TODO(F3): replace env resolution with the router_credentials AES-GCM vault decryption
+//! Operator keys serve tenants only on routers the operator explicitly allows through
+//! [`OPERATOR_KEY_ROUTERS_VAR`]. Unset, nothing is allowed — the production posture
+//! (DECISIONS §12 (c)): a tenant without its own credential is never served on the operator's
+//! key, and gets a "connect a provider" refusal instead. A development setup opts in
+//! explicitly (`*` for every router).
+//!
+//! The policy is applied in two places, so neither alone has to hold the line:
+//!
+//! 1. **At boot** ([`apply_operator_allowance`]): a router the allowance does not cover loses
+//!    its `api_key_env`, so neither [`env_key_resolver`] nor an adapter's own env lookup can
+//!    present an operator key for it.
+//! 2. **Per request** ([`TenantRouterPolicy::restrict`]): the engine is told to ignore every
+//!    key-requiring router the tenant holds no credential for and the allowance does not
+//!    cover. That also covers adapters with ambient credentials (e.g. an AWS credential
+//!    chain), which no `api_key_env` controls.
+//!
+//! Routers that need no key (`api_key_env` unset, e.g. a local runtime) stay eligible for
+//! every tenant.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 
 use gateway::types::config::GatewayConfig;
+use gateway::types::error::{GatewayError, HumanAction};
+use gateway::types::request::{InferenceRequest, RoutingPreferences};
+use gateway::SkipReason;
+
+/// Operator setting: the routers whose operator (env) provider key may serve a tenant that has
+/// no credential of its own. A comma-separated list of router names, or `*` for every router.
+/// Unset or empty: none.
+pub const OPERATOR_KEY_ROUTERS_VAR: &str = "TORII_OPERATOR_KEY_ROUTERS";
+
+/// Which routers' operator keys may serve tenants (see [`OPERATOR_KEY_ROUTERS_VAR`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum OperatorKeyAllowance {
+    /// No operator key serves a tenant. The default.
+    #[default]
+    None,
+    /// Every router's operator key may serve a tenant (`*`).
+    All,
+    /// Only these routers' operator keys may serve a tenant.
+    Routers(BTreeSet<String>),
+}
+
+impl OperatorKeyAllowance {
+    /// Parse the setting's raw value: `*` is every router, otherwise a comma-separated list of
+    /// router names (blank entries ignored). Absent or blank is [`OperatorKeyAllowance::None`].
+    pub fn parse(raw: Option<&str>) -> Self {
+        let raw = raw.unwrap_or_default().trim();
+        if raw == "*" {
+            return Self::All;
+        }
+        let routers: BTreeSet<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_string)
+            .collect();
+        if routers.is_empty() {
+            Self::None
+        } else {
+            Self::Routers(routers)
+        }
+    }
+
+    /// Read the setting from the process environment.
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var(OPERATOR_KEY_ROUTERS_VAR).ok().as_deref())
+    }
+
+    /// Whether `router`'s operator key may serve a tenant.
+    pub fn allows(&self, router: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Routers(routers) => routers.contains(router),
+        }
+    }
+}
+
+impl fmt::Display for OperatorKeyAllowance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "none"),
+            Self::All => write!(f, "all routers"),
+            Self::Routers(routers) => {
+                write!(
+                    f,
+                    "{}",
+                    routers.iter().cloned().collect::<Vec<_>>().join(", ")
+                )
+            }
+        }
+    }
+}
+
+/// The per-request half of the policy: which routers a tenant may be served on only with a
+/// credential of its own. Built once at boot by [`apply_operator_allowance`]; the default
+/// restricts nothing.
+#[derive(Debug, Clone, Default)]
+pub struct TenantRouterPolicy {
+    /// Key-requiring routers the operator allowance does not cover.
+    requires_tenant_credential: BTreeSet<String>,
+    /// Every key-requiring router (allowed or not) — the boot summary's denominator.
+    key_requiring: usize,
+}
+
+impl TenantRouterPolicy {
+    /// Routers that serve a tenant only on the tenant's own credential.
+    pub fn requires_tenant_credential(&self) -> &BTreeSet<String> {
+        &self.requires_tenant_credential
+    }
+
+    /// Restrict `ireq` to the routers its tenant can be served on: those it carries a
+    /// credential for (`ireq.credentials`, filled from the vault first), those that need no
+    /// key, and those the operator allowance covers. Every other key-requiring router is added
+    /// to the request's `routing.ignore` list, so the engine never selects it. A request with
+    /// nothing to exclude is left untouched.
+    pub fn restrict(&self, ireq: &mut InferenceRequest) {
+        let excluded: Vec<String> = self
+            .requires_tenant_credential
+            .iter()
+            .filter(|router| !ireq.credentials.contains_key(router.as_str()))
+            .cloned()
+            .collect();
+        if excluded.is_empty() {
+            return;
+        }
+        let ignore = ireq
+            .routing
+            .get_or_insert_with(RoutingPreferences::default)
+            .ignore
+            .get_or_insert_with(Default::default);
+        for router in excluded {
+            if !ignore.routers.contains(&router) {
+                ignore.routers.push(router);
+            }
+        }
+    }
+}
+
+/// Apply the operator-key allowance to the loaded config, before the engine is built from it.
+///
+/// A key-requiring router (one with an `api_key_env`) the allowance does not cover has its
+/// `api_key_env` cleared, so no operator key can be resolved or read for it; the returned
+/// [`TenantRouterPolicy`] lists those routers for the per-request restriction.
+pub fn apply_operator_allowance(
+    config: &mut GatewayConfig,
+    allowance: &OperatorKeyAllowance,
+) -> TenantRouterPolicy {
+    let mut policy = TenantRouterPolicy::default();
+    for (id, router) in config.routers.iter_mut() {
+        if router.api_key_env.is_none() {
+            continue;
+        }
+        policy.key_requiring += 1;
+        if !allowance.allows(id) {
+            router.api_key_env = None;
+            policy.requires_tenant_credential.insert(id.clone());
+        }
+    }
+    policy
+}
 
 /// Build a `router_id → env_var_name` map from the loaded [`GatewayConfig`].
 ///
-/// Only routers that have a non-`None` `api_key_env` field are included.
-/// Routers with no configured env var (e.g. `ollama`, which uses no API key)
-/// are omitted — the resolver will return `None` for them automatically.
+/// Only routers that still have an `api_key_env` are included — after
+/// [`apply_operator_allowance`], exactly the key-requiring routers the operator allows.
+/// Routers with no env var (e.g. `ollama`, which uses no API key) are omitted, so the resolver
+/// returns `None` for them.
 pub fn router_env_map(config: &GatewayConfig) -> HashMap<String, String> {
     config
         .routers
@@ -32,14 +192,13 @@ pub fn router_env_map(config: &GatewayConfig) -> HashMap<String, String> {
         .collect()
 }
 
-/// Build a resolver closure that maps `router_id → Option<api_key>`.
+/// Build a resolver closure that maps `router_id → Option<api_key>` for
+/// `Gateway::refresh_router_keys`.
 ///
 /// The closure looks up the router id in `router_env` to find the env-var
 /// name, then reads the live value via `std::env::var`. An empty string is
 /// treated as absent (returns `None`) so placeholder entries in `.env` files
 /// don't accidentally propagate as keys.
-///
-/// # TODO(F3): replace env resolution with the router_credentials AES-GCM vault decryption
 pub fn env_key_resolver(router_env: HashMap<String, String>) -> impl Fn(&str) -> Option<String> {
     move |router_id: &str| {
         let var = router_env.get(router_id)?;
@@ -47,59 +206,43 @@ pub fn env_key_resolver(router_env: HashMap<String, String>) -> impl Fn(&str) ->
     }
 }
 
-// Inert placeholders so the policy tests below compile; the next commit implements them.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OperatorKeyAllowance {
-    None,
-    All,
-    Routers(std::collections::BTreeSet<String>),
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl OperatorKeyAllowance {
-    pub fn parse(_raw: Option<&str>) -> Self {
-        Self::All
-    }
-    pub fn allows(&self, _router: &str) -> bool {
-        true
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TenantRouterPolicy {
-    requires_tenant_credential: std::collections::BTreeSet<String>,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl TenantRouterPolicy {
-    pub fn requires_tenant_credential(&self) -> &std::collections::BTreeSet<String> {
-        &self.requires_tenant_credential
-    }
-    pub fn restrict(&self, _ireq: &mut gateway::types::request::InferenceRequest) {}
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn apply_operator_allowance(
-    _config: &mut GatewayConfig,
-    _allowance: &OperatorKeyAllowance,
-) -> TenantRouterPolicy {
-    TenantRouterPolicy::default()
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
+/// The boot log line for the operator-key posture: the allowance, how many key-requiring
+/// routers have an operator key available (`is_set` says whether an env var holds a value),
+/// and how many serve tenants only on their own credential. Names routers and counts only —
+/// never a key.
 pub fn boot_summary(
-    _allowance: &OperatorKeyAllowance,
-    _router_env: &HashMap<String, String>,
-    _policy: &TenantRouterPolicy,
-    _is_set: impl Fn(&str) -> bool,
+    allowance: &OperatorKeyAllowance,
+    router_env: &HashMap<String, String>,
+    policy: &TenantRouterPolicy,
+    is_set: impl Fn(&str) -> bool,
 ) -> String {
-    String::new()
+    let resolved = router_env.values().filter(|var| is_set(var)).count();
+    format!(
+        "keys: operator-key allowance: {allowance}; {resolved}/{} key-requiring routers have \
+         an operator provider key; {} serve tenants only on their own credential",
+        policy.key_requiring,
+        policy.requires_tenant_credential().len(),
+    )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn is_provider_not_connected(_err: &gateway::types::error::GatewayError) -> bool {
-    false
+/// Whether an engine failure means the tenant has no credential for any router that could have
+/// served the request — the caller's to fix by connecting a provider, not a provider outage.
+///
+/// True when selection admitted nothing and a candidate was excluded by
+/// [`TenantRouterPolicy::restrict`] (`/v1/chat` carries no caller routing preferences, so an
+/// exclusion there is this policy's), or when the engine itself asks for a credential.
+pub fn is_provider_not_connected(err: &GatewayError) -> bool {
+    match err {
+        GatewayError::AllGated {
+            human_action: Some(HumanAction::ProvideCredential),
+            ..
+        } => true,
+        GatewayError::NoCandidates { skipped, .. } => {
+            let excluded = SkipReason::ExcludedByPolicy.to_string();
+            skipped.iter().any(|s| s.ends_with(&excluded))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

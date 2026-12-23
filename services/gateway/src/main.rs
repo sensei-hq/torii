@@ -165,7 +165,13 @@ async fn main() -> anyhow::Result<()> {
     // Load the real GatewayConfig from the Postgres config tables (Task 4).
     // Reads catalog.routers, catalog.models, and catalog.chains for the
     // platform tenant; logs router/model/chain counts on success.
-    let config = torii_core::load_gateway_config(&pool).await?;
+    let mut config = torii_core::load_gateway_config(&pool).await?;
+
+    // Operator provider keys serve tenants only on the routers the operator explicitly allows
+    // (TORII_OPERATOR_KEY_ROUTERS, default none — DECISIONS §12 (c)). Applied to the config
+    // before the engine is built, so an uncovered router has no operator key to present.
+    let allowance = keys::OperatorKeyAllowance::from_env();
+    let router_policy = keys::apply_operator_allowance(&mut config, &allowance);
 
     // Build the router_id → env_var_name map before Gateway::new moves config.
     let router_env = keys::router_env_map(&config);
@@ -175,24 +181,21 @@ async fn main() -> anyhow::Result<()> {
     // `EngineEmbedder` (config-driven embedding runs through the SAME engine).
     let gateway = Arc::new(Gateway::new(config, adapters, cb));
 
-    // Inject provider (BYOK) keys from the process environment (Task 5).
-    // F3 vault decryption is deferred; keys resolve via std::env::var.
+    // Operator keys for the allowed routers, from the process environment. Tenant keys are
+    // per request (F3 vault → `inject_tenant_credentials`).
     gateway
         .refresh_router_keys(keys::env_key_resolver(router_env.clone()))
         .await;
-    let resolved = router_env
-        .values()
-        .filter(|v| std::env::var(v).is_ok())
-        .count();
-    let total = router_env.len();
     tracing::info!(
-        "keys: {}/{} routers have a provider key in env",
-        resolved,
-        total
+        "{}",
+        keys::boot_summary(&allowance, &router_env, &router_policy, |var| {
+            std::env::var(var).is_ok_and(|v| !v.is_empty())
+        })
     );
 
     // F3 BYOK: build the per-tenant credential cache from the env KEK. An absent/invalid KEK
-    // ⇒ BYOK disabled (env/platform keys still serve) — the gateway still starts.
+    // ⇒ BYOK disabled: tenants have no credentials of their own, so only keyless and
+    // operator-allowed routers serve — the gateway still starts.
     let tenant_keys = crate::state::build_tenant_key_cache(pool.clone()).await;
 
     // C5 RAG wiring — config-driven, no-hardcoded-ops (chain / model / bucket from env):
@@ -227,7 +230,7 @@ async fn main() -> anyhow::Result<()> {
         gateway,
         jwks: RwLock::new(jwks),
         tenant_keys,
-        router_policy: keys::TenantRouterPolicy::default(),
+        router_policy,
         object_store,
         ingestor,
         retriever,

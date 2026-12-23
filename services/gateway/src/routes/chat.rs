@@ -360,20 +360,35 @@ pub(crate) async fn auto_fallback_enabled(state: &SharedState, tenant: Option<Uu
 }
 
 /// F3 BYOK: overlay the caller-tenant's decrypted vault keys onto the request as the
-/// per-call `credentials` override (the engine prefers them over the platform/env key
-/// per router). **Fail-safe** — no tenant, an empty map, or a vault error leaves the
-/// request on platform keys; a bad BYOK setup never denies inference.
+/// per-call `credentials` override (the engine presents them for their routers), then restrict
+/// the request to the routers the tenant can be served on ([`crate::keys::TenantRouterPolicy`]):
+/// those it has a credential for, keyless ones, and ones the operator allowance covers. No
+/// tenant, an empty map, or a vault error leaves the request with no tenant credentials, so a
+/// key-requiring router outside the allowance is never selected — the call answers "connect a
+/// provider" ([`engine_error`]) rather than running on the operator's key.
 pub(crate) async fn inject_tenant_credentials(
     state: &SharedState,
     tenant: Option<Uuid>,
     ireq: &mut InferenceRequest,
 ) {
-    let Some(tenant) = tenant else { return };
+    if let Some(tenant) = tenant {
+        overlay_tenant_credentials(state, tenant, ireq).await;
+    }
+    state.router_policy.restrict(ireq);
+}
+
+/// The vault half of [`inject_tenant_credentials`]: the tenant's api_key and OAuth credentials,
+/// keyed by router name.
+async fn overlay_tenant_credentials(
+    state: &SharedState,
+    tenant: Uuid,
+    ireq: &mut InferenceRequest,
+) {
     // api_key credentials (raw values → the engine's x-api-key path).
     match state.tenant_keys.get(tenant).await {
         Ok(creds) if !creds.is_empty() => ireq.credentials = (*creds).clone(),
         Ok(_) => {}
-        Err(e) => tracing::warn!("F3: tenant key resolve failed, using platform keys: {e}"),
+        Err(e) => tracing::warn!("F3: tenant key resolve failed, no tenant credentials: {e}"),
     }
     // OAuth credentials — marked with the kernel `oauth:` prefix so the adapter presents them
     // as a bearer token. Overlaid on the same map keyed by router name; a router with both an
@@ -387,9 +402,8 @@ pub(crate) async fn inject_tenant_credentials(
                 );
             }
         }
-        Err(e) => tracing::warn!("F3: tenant oauth resolve failed, using platform keys: {e}"),
+        Err(e) => tracing::warn!("F3: tenant oauth resolve failed, no oauth credentials: {e}"),
     }
-    state.router_policy.restrict(ireq);
 }
 
 /// Snapshot the engine's routing decision as an `ExecutionTrace` for the ledger, linked to
@@ -450,9 +464,22 @@ fn error_response(code: StatusCode, msg: &str) -> Response {
         })
 }
 
-// Inert placeholder so the refusal test compiles; the next commit implements it.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn engine_error(_e: &gateway::types::error::GatewayError) -> (StatusCode, String) {
+/// The client-facing answer for an engine failure. A tenant with no credential for any router
+/// that could serve the request gets a typed 403 `provider_not_connected` naming the remedy
+/// (DECISIONS §12 (c)); anything else is a 502 that discloses no upstream/provider internals
+/// (the caller logs the error server-side).
+pub(crate) fn engine_error(e: &gateway::types::error::GatewayError) -> (StatusCode, String) {
+    if crate::keys::is_provider_not_connected(e) {
+        return (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "No provider is connected for this workspace. Connect a provider \
+                          (your own API key) in Connections, then retry.",
+                "code": "provider_not_connected",
+            })
+            .to_string(),
+        );
+    }
     (
         StatusCode::BAD_GATEWAY,
         "upstream provider error".to_string(),
@@ -500,10 +527,7 @@ pub async fn post_chat(
             let _ = crate::budgets::release(&state.pool, tenant, hold).await;
             // Don't disclose upstream/provider internals to the client — log server-side.
             tracing::error!("chat: gateway execute error: {}", e);
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                "upstream provider error".to_string(),
-            ));
+            return Err(engine_error(&e));
         }
     };
 
@@ -869,7 +893,14 @@ pub async fn post_chat_stream(
                 let _ = crate::budgets::release(&state.pool, tenant, hold).await;
                 // Don't disclose upstream/provider internals to the client — log server-side.
                 tracing::error!("chat/stream: gateway execute error: {}", e);
-                let _ = tx.send(Ok(sse_error("upstream provider error"))).await;
+                // A typed refusal is already a JSON object; an outage message gets wrapped.
+                let (code, body) = engine_error(&e);
+                let event = if code.is_client_error() {
+                    format!("event: error\ndata: {body}\n\n").into_bytes()
+                } else {
+                    sse_error(&body)
+                };
+                let _ = tx.send(Ok(event)).await;
             }
         }
     });
@@ -969,6 +1000,7 @@ async fn post_chat_with_tools(
         messages: std::sync::Mutex::new(base),
         total_cost: std::sync::Mutex::new(0.0),
         last_model: std::sync::Mutex::new(None),
+        refusal: std::sync::Mutex::new(None),
     };
     let transport = GatewayTransport {
         pool: state.pool.clone(),
@@ -987,7 +1019,11 @@ async fn post_chat_with_tools(
         .await
         .map_err(|e| {
             tracing::error!("chat/tools: loop error: {e}");
-            (StatusCode::BAD_GATEWAY, "tool loop error".to_string())
+            turn.refusal
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or((StatusCode::BAD_GATEWAY, "tool loop error".to_string()))
         })?;
 
     let model = turn.last_model.lock().unwrap().clone();
@@ -1016,6 +1052,9 @@ struct GatewayModelTurn<'a> {
     messages: std::sync::Mutex<Vec<Message>>,
     total_cost: std::sync::Mutex<f64>,
     last_model: std::sync::Mutex<Option<String>>,
+    /// A typed refusal from a turn ("connect a provider"), surfaced as the loop's answer instead
+    /// of a generic tool-loop error.
+    refusal: std::sync::Mutex<Option<(StatusCode, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -1102,6 +1141,9 @@ impl ModelTurn for GatewayModelTurn<'_> {
             Ok(r) => r,
             Err(e) => {
                 let _ = crate::budgets::release(&self.state.pool, self.tenant, hold).await;
+                if crate::keys::is_provider_not_connected(&e) {
+                    *self.refusal.lock().unwrap() = Some(engine_error(&e));
+                }
                 return Err(tools::ToolError::Transport(format!("engine: {e}")));
             }
         };

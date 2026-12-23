@@ -44,9 +44,11 @@ pub struct AppState {
     /// key-rotation (kid miss). Updated in-place by the auth middleware.
     pub jwks: RwLock<JwkSet>,
     /// F3 per-tenant BYOK credential cache. `None` vault ⇒ BYOK disabled (no KEK) —
-    /// `get` returns an empty map and the engine uses the platform/env keys.
+    /// `get` returns an empty map, so tenants are served only on keyless and operator-allowed
+    /// routers (see `router_policy`).
     pub tenant_keys: TenantKeyCache,
-    /// Which routers a tenant may be served on without a credential of its own.
+    /// Which routers a tenant may be served on only with a credential of its own (the
+    /// operator-key allowance, `crate::keys`). Applied per request by `inject_tenant_credentials`.
     pub router_policy: crate::keys::TenantRouterPolicy,
     /// C5 RAG · object storage for document originals + derived artifacts (signed upload/download).
     pub object_store: Arc<dyn crate::rag::storage::ObjectStore>,
@@ -68,8 +70,8 @@ pub type SharedState = Arc<AppState>;
 /// - **dev / anything else** — a base64 env KEK (`TORII_KEK`).
 ///
 /// Any failure (missing/invalid KEK, unreadable vault secret) disables BYOK without failing
-/// startup: the cache is built with no vault so platform/env keys still serve — a bad BYOK setup
-/// never denies inference.
+/// startup: the cache is built with no vault, so keyless and operator-allowed routers still serve
+/// and every other router answers "connect a provider".
 pub async fn build_tenant_key_cache(pool: PgPool) -> TenantKeyCache {
     let env = std::env::var("TORII_ENV").unwrap_or_else(|_| "dev".to_string());
     let kek = resolve_kek(&pool, &env).await;

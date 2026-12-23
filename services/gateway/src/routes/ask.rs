@@ -38,8 +38,8 @@ use crate::{
     rag::retrieve::{RetrieveQuery, ScoredChunk},
     routes::{
         chat::{
-            auto_fallback_enabled, build_trace, inject_tenant_credentials, masking_enabled,
-            reserve_budget,
+            auto_fallback_enabled, build_trace, engine_error, inject_tenant_credentials,
+            masking_enabled, reserve_budget,
         },
         rpc::authorize,
     },
@@ -293,7 +293,7 @@ pub async fn ask(
         Err(e) => {
             let _ = crate::budgets::release(&state.pool, tenant, hold).await;
             tracing::error!("ask: gateway execute error: {e}");
-            return (StatusCode::BAD_GATEWAY, "upstream provider error").into_response();
+            return engine_error(&e).into_response();
         }
     };
 

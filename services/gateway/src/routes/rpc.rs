@@ -263,9 +263,21 @@ async fn write_node(
 }
 
 /// The client-facing reason when a node write was refused because of the org tree's shape, or
-/// `None` when the error is not the caller's to fix (→ 500).
-fn org_tree_rejection(_e: &sqlx::Error) -> Option<String> {
-    None
+/// `None` when the error is not the caller's to fix (→ 500). The database owns the tree's shape
+/// (`uq_org_units_one_root`, the `org_units_tree_shape` trigger, the composite in-tenant parent FK);
+/// this only names which of those refused the write.
+fn org_tree_rejection(e: &sqlx::Error) -> Option<String> {
+    let db = e.as_database_error()?;
+    match db.constraint()? {
+        "uq_org_units_one_root" => {
+            Some("the organization already has a root; parent_id must name an existing node".into())
+        }
+        "org_units_tree_shape" => Some(db.message().to_string()),
+        "org_units_tenant_id_parent_id_fkey" => {
+            Some("parent_id must name an existing node in this organization".into())
+        }
+        _ => None,
+    }
 }
 
 /// `POST /rpc/budgets/upsert-node` — capability `budget.write`.

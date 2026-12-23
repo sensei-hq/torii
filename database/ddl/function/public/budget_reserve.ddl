@@ -16,8 +16,9 @@ create or replace function public.budget_reserve(
 language plpgsql
 as $$
 declare
-  v_path uuid[];
-  v_bad  uuid;
+  v_path   uuid[];
+  v_cyclic boolean;
+  v_bad    uuid;
   v_hold uuid;
 begin
   -- Idempotent retry: return the existing active hold for this key.
@@ -29,6 +30,8 @@ begin
 
   -- Walk the org tree leaf → root over core.org_units.parent_id (p_node == the leaf unit's id, DC-1),
   -- then map each ancestor unit to its cap row → v_path is the governance.nodes ids on the path.
+  -- The CYCLE clause ends the walk if it revisits a unit; a cyclic path has no root, so it is refused
+  -- (org_units_tree_shape prevents writing one — this keeps the walk bounded regardless).
   with recursive up as (
     select ou.id, ou.parent_id from core.org_units ou
      where ou.tenant_id = p_tenant and ou.id = p_node
@@ -36,11 +39,17 @@ begin
     select ou.id, ou.parent_id from core.org_units ou
       join up on ou.id = up.parent_id
      where ou.tenant_id = p_tenant
-  )
-  select array_agg(n.id) into v_path
+  ) cycle id set is_cycle using walk
+  select array_agg(n.id) filter (where n.id is not null and not up.is_cycle),
+         coalesce(bool_or(up.is_cycle), false)
+    into v_path, v_cyclic
     from up
-    join governance.nodes n
+    left join governance.nodes n
       on n.tenant_id = p_tenant and n.org_unit_id = up.id;
+
+  if v_cyclic then
+    raise exception 'org tree is cyclic above budget node %', p_node using errcode = 'data_exception';
+  end if;
 
   if v_path is null then
     raise exception 'budget node % not found', p_node using errcode = 'no_data_found';

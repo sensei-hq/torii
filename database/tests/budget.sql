@@ -3,9 +3,10 @@
 \echo '== C3 hard-reserve: over-cap reserves are rejected =='
 begin;
   -- §D Phase 5: structure in core.org_units, caps in governance.nodes (id == org_unit_id, DC-1).
-  -- org (cap 100, hard) → user (no cap). Levels 0/3 must exist in unit_levels (seeded for the platform tenant).
+  -- org (cap 100, hard) → user (no cap), hung under the tenant's seeded (uncapped) root: one root per
+  -- tenant. Levels 1/3 must exist in unit_levels (seeded for the platform tenant).
   insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
-    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000a1',null,0,'Org',false,'t'),
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000a1',(select id from core.org_units where tenant_id='00000000-0000-0000-0000-000000000000' and parent_id is null),1,'Org',false,'t'),
     ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000a2','b0d0e000-0000-0000-0000-0000000000a1',3,'U',true,'t');
   insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,enforcement,modified_by) values
     ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000a1','b0d0e000-0000-0000-0000-0000000000a1',100,'hard','t'),
@@ -49,7 +50,7 @@ begin;
   -- amounts revert to numeric(12,2) these round to 0.00 and spend never accrues
   -- (a silent budget leak). org cap 1.00 → user (no cap).
   insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
-    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000b1',null,0,'OrgP',false,'t'),
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000b1',(select id from core.org_units where tenant_id='00000000-0000-0000-0000-000000000000' and parent_id is null),1,'OrgP',false,'t'),
     ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000b2','b0d0e000-0000-0000-0000-0000000000b1',3,'UP',true,'t');
   insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,enforcement,modified_by) values
     ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000000b1','b0d0e000-0000-0000-0000-0000000000b1',1,'hard','t'),

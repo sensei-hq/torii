@@ -31,6 +31,13 @@ select
 , n.period
 , n.alert_threshold
 , n.free_floor_enabled
+  -- the current period window [period_started_at, period_ends_at). Appended last so
+  -- `create or replace view` keeps the existing columns' positions. Length inlined (twin of
+  -- governance.budget_period_length) for the same apply-order reason as `kind` above.
+, n.period_started_at
+, n.period_started_at + case n.period
+    when 'daily' then interval '1 day' when 'weekly' then interval '7 days' else interval '1 month'
+  end                                as period_ends_at
 from governance.nodes n
 join core.org_units ou
   on  ou.tenant_id = n.tenant_id
@@ -38,6 +45,7 @@ join core.org_units ou
 
 comment on view budget_tree_for_tenant is
 'Budget-tree read shield (§D §B, Phase 5): the flat BudgetNode contract for /v1/budgets. Reassembles
-{id,parent_id,kind,name,cap/spent/reserved,enforcement,period,alert_threshold,free_floor_enabled} from
+{id,parent_id,kind,name,cap/spent/reserved,enforcement,period,period_started_at,period_ends_at,
+alert_threshold,free_floor_enabled} from
 core.org_units (structure) × governance.nodes (cap, 1:1 via org_unit_id==id) with kind from
 core.unit_kind(org_units.level). Gateway-internal; never grant to authenticated.';

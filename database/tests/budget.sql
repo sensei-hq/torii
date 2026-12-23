@@ -402,7 +402,7 @@ begin
       (select reserved_amount from governance.nodes where id = org); end if;
 
   -- 2. a commit racing a reserve across the next boundary: every dollar is in exactly one period.
-  perform * from extensions.dblink('race_b', 'update governance.nodes set period_started_at = period_started_at - interval ''1 day'' where id in (''b0d0e000-0000-0000-0000-000000000151'',''b0d0e000-0000-0000-0000-000000000152'')') as x(s text);
+  perform * from extensions.dblink('race_b', 'update governance.nodes set period_started_at = now() - interval ''1 day 30 seconds'' where id in (''b0d0e000-0000-0000-0000-000000000151'',''b0d0e000-0000-0000-0000-000000000152'')') as x(s text);
   perform * from extensions.dblink('race_a', 'begin') as x(s text);
   perform * from extensions.dblink('race_a', format('select public.budget_commit(''00000000-0000-0000-0000-000000000000'',%L,0.3)::text', ha)) as x(r text);
   perform extensions.dblink_send_query('race_b', format(reserve, '0.1'));

@@ -20,6 +20,10 @@ begin
    for update;
   if not found then return; end if;
 
+  -- A node whose period has ended starts a new one first, so the spend lands in the period it is
+  -- committed in and a closed period's archived spend is final.
+  perform governance.roll_budget_periods(p_tenant, v_path);
+
   update governance.nodes
      set reserved_amount = greatest(0, reserved_amount - v_amount),
          spent_amount    = spent_amount + p_actual

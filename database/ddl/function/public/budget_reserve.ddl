@@ -5,7 +5,8 @@ set search_path to public, core, governance, extensions;
 -- are governance.nodes joined on org_unit_id. p_node is the caller's node id == its org_unit_id (DC-1),
 -- so the walk starts at that unit. Locks the cap rows on the ancestor path FOR UPDATE, verifies every
 -- HARD ancestor has headroom (cap - spent - reserved >= amount), bumps reserved_amount on the path, and
--- records a budget_hold. Serialized by the row locks → a hard cap cannot be exceeded even under
+-- records a budget_hold. Daily/weekly/monthly nodes whose period has ended are rolled over first
+-- (governance.roll_budget_periods), so a cap applies per period. Serialized by the row locks → a hard cap cannot be exceeded even under
 -- concurrent calls. Raises check_violation when over cap.
 create or replace function public.budget_reserve(
   p_tenant uuid,
@@ -60,6 +61,10 @@ begin
    where tenant_id = p_tenant and id = any(v_path)
    for update;
 
+  -- A node whose period has ended starts a new one before its headroom is checked (spend archived,
+  -- spent_amount zeroed) — under the path lock, so concurrent reserves reset a period exactly once.
+  perform governance.roll_budget_periods(p_tenant, v_path);
+
   -- Any HARD ancestor without headroom blocks the whole reserve.
   select id into v_bad from governance.nodes
    where tenant_id = p_tenant and id = any(v_path)
@@ -89,5 +94,5 @@ grant execute on function public.budget_reserve(uuid, uuid, numeric, text) to se
 
 comment on function public.budget_reserve is
 'C3/RW7: concurrency-safe hard-cap reserve (§D Phase 5: ancestor path from core.org_units.parent_id,
-caps from governance.nodes via org_unit_id). Locks the ancestor path, checks headroom at every hard
-node, records a budget_hold. service_role only.';
+caps from governance.nodes via org_unit_id). Locks the ancestor path, rolls over nodes whose period
+has ended, checks headroom at every hard node, records a budget_hold. service_role only.';

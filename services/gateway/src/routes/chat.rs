@@ -427,9 +427,9 @@ pub(crate) async fn execute_within_allowance(
     let operator_routers = state.router_policy.operator_routers(ireq);
     let mut hold = None;
     if !operator_routers.is_empty() {
-        match crate::allowance::reserve(&state.pool, tenant, estimate).await {
-            Ok(true) => hold = Some(estimate),
-            Ok(false) => {
+        match crate::allowance::Hold::reserve(&state.pool, tenant, estimate).await {
+            Ok(Some(reserved)) => hold = Some(reserved),
+            Ok(None) => {
                 crate::keys::TenantRouterPolicy::exclude(ireq, &operator_routers);
                 creds.excluded = true;
                 creds.allowance_exhausted = true;
@@ -445,12 +445,12 @@ pub(crate) async fn execute_within_allowance(
         }
     }
     let result = crate::keys::execute_for_tenant(&state.gateway, ireq).await;
-    if let Some(reserved) = hold {
+    if let Some(hold) = hold {
         let spent = result
             .as_ref()
-            .map(|resp| operator_spend(resp, &operator_routers, reserved))
+            .map(|resp| operator_spend(resp, &operator_routers, hold.amount()))
             .unwrap_or(0.0);
-        if let Err(e) = crate::allowance::settle(&state.pool, tenant, reserved, spent).await {
+        if let Err(e) = hold.settle(spent).await {
             tracing::error!(?e, "chat: platform allowance settle failed");
         }
     }

@@ -8,9 +8,10 @@
 //! - its **platform allowance** ([`TRIAL_ALLOWANCE_VAR`], `governance.platform_allowances`): what
 //!   it may spend on the operator's provider keys. Only the operator changes it.
 //!
-//! A call that may be served on an operator key [`reserve`]s its worst-case estimate against the
-//! allowance first; when the allowance cannot cover it, those routers are excluded from the
-//! call. After the call the hold is [`settle`]d with what the operator key actually served.
+//! A call that may be served on an operator key reserves its worst-case estimate against the
+//! allowance first ([`Hold::reserve`]); when the allowance cannot cover it, those routers are
+//! excluded from the call. After the call the [`Hold`] is settled with what the operator key
+//! actually served; a call abandoned before then (the client went away) settles on drop.
 
 use std::fmt;
 
@@ -102,15 +103,77 @@ pub async fn reserve(pool: &PgPool, tenant: Uuid, amount: f64) -> Result<bool, s
     Ok(reserved.rows_affected() == 1)
 }
 
+/// One call's reservation against a tenant's platform allowance, settled exactly once: by
+/// [`Hold::settle`], or — when the call is abandoned first (its future dropped, as when the
+/// client disconnects mid-call) — on drop, charged the whole hold, since the provider may
+/// already have served it.
+pub struct Hold {
+    pool: PgPool,
+    tenant: Uuid,
+    amount: f64,
+    settled: bool,
+}
+
+impl Hold {
+    /// [`reserve`] `amount` of `tenant`'s allowance; `None` when the allowance cannot cover it.
+    pub async fn reserve(
+        pool: &PgPool,
+        tenant: Uuid,
+        amount: f64,
+    ) -> Result<Option<Self>, sqlx::Error> {
+        Ok(reserve(pool, tenant, amount).await?.then(|| Self {
+            pool: pool.clone(),
+            tenant,
+            amount,
+            settled: false,
+        }))
+    }
+
+    /// The amount reserved.
+    pub fn amount(&self) -> f64 {
+        self.amount
+    }
+
+    /// Release the hold and record `spent`. The write runs in its own task, so it completes
+    /// even if the caller is dropped while waiting for it.
+    pub async fn settle(mut self, spent: f64) -> Result<(), sqlx::Error> {
+        self.settled = true;
+        let (pool, tenant, amount) = (self.pool.clone(), self.tenant, self.amount);
+        match tokio::spawn(async move { settle(&pool, tenant, amount, spent).await }).await {
+            Ok(result) => result,
+            Err(e) => {
+                tracing::error!(?e, "allowance: settle task failed");
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let (pool, tenant, amount) = (self.pool.clone(), self.tenant, self.amount);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Err(e) = settle(&pool, tenant, amount, amount).await {
+                        tracing::error!(?e, %tenant, "allowance: abandoned hold not settled");
+                    }
+                });
+            }
+            Err(_) => {
+                tracing::error!(%tenant, amount, "allowance: abandoned hold outside a runtime")
+            }
+        }
+    }
+}
+
 /// Settle a [`reserve`]d hold: release `reserved` and record `spent`, the cost the operator's key
 /// actually served (0 when the call was served on the tenant's own credential, a keyless
 /// router, or failed).
-pub async fn settle(
-    pool: &PgPool,
-    tenant: Uuid,
-    reserved: f64,
-    spent: f64,
-) -> Result<(), sqlx::Error> {
+async fn settle(pool: &PgPool, tenant: Uuid, reserved: f64, spent: f64) -> Result<(), sqlx::Error> {
     sqlx::query(
         "update governance.platform_allowances \
             set reserved_amount = greatest(reserved_amount - $2::numeric, 0), \

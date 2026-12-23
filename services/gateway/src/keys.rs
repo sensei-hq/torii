@@ -33,8 +33,8 @@ use std::fmt;
 
 use gateway::types::config::GatewayConfig;
 use gateway::types::error::{GatewayError, HumanAction};
-use gateway::types::request::{InferenceRequest, RoutingPreferences};
-use gateway::SkipReason;
+use gateway::types::request::{InferenceRequest, InferenceResponse, RoutingPreferences};
+use gateway::{Gateway, SkipReason};
 
 /// Operator setting: the routers whose operator (env) provider key may serve a tenant that has
 /// no credential of its own. A comma-separated list of router names, or `*` for every router.
@@ -243,6 +243,15 @@ pub fn is_provider_not_connected(err: &GatewayError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Run a tenant's call on the engine. Every tenant call path (`/v1/chat`, its stream and tool
+/// turns, `/v1/ask`) executes through here, after [`TenantRouterPolicy::restrict`].
+pub async fn execute_for_tenant(
+    gateway: &Gateway,
+    req: &InferenceRequest,
+) -> Result<InferenceResponse, GatewayError> {
+    gateway.execute(req).await
 }
 
 #[cfg(test)]

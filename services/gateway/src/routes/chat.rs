@@ -517,7 +517,7 @@ pub async fn post_chat(
     let (tenant, node, hold) = reserve_budget(&state, &claims, input_est, max_tokens).await?;
 
     let start = Instant::now();
-    let exec = state.gateway.execute(&ireq).await;
+    let exec = crate::keys::execute_for_tenant(&state.gateway, &ireq).await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
     let resp = match exec {
@@ -762,7 +762,7 @@ pub async fn post_chat_stream(
 
     tokio::spawn(async move {
         let start = Instant::now();
-        match state.gateway.execute(&ireq).await {
+        match crate::keys::execute_for_tenant(&state.gateway, &ireq).await {
             Ok(resp) => {
                 // C4 governance: redact the model's OUTPUT before it streams to the client
                 // (parity with post_chat), honoring the workspace masking posture.
@@ -1135,7 +1135,7 @@ impl ModelTurn for GatewayModelTurn<'_> {
             .map_err(|(code, msg)| tools::ToolError::Transport(format!("budget {code}: {msg}")))?;
 
         let start = Instant::now();
-        let exec = self.state.gateway.execute(&ireq).await;
+        let exec = crate::keys::execute_for_tenant(&self.state.gateway, &ireq).await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let resp = match exec {
             Ok(r) => r,

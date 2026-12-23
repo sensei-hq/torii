@@ -286,7 +286,7 @@ pub async fn ask(
         Err((code, msg)) => return (code, msg).into_response(),
     };
     let start = Instant::now();
-    let exec = state.gateway.execute(&ireq).await;
+    let exec = crate::keys::execute_for_tenant(&state.gateway, &ireq).await;
     let duration_ms = start.elapsed().as_millis() as u64;
     let resp = match exec {
         Ok(r) => r,

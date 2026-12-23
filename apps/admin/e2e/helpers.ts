@@ -1,4 +1,21 @@
 import { expect, type Page } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+
+/** The admin app's own env — the anon key is public by design (it is shipped to the browser). */
+export function adminEnv(): Record<string, string> {
+	const raw = readFileSync(resolve(import.meta.dirname, '..', '.env'), 'utf8')
+	return Object.fromEntries(
+		raw
+			.split('\n')
+			.map((l) => l.trim())
+			.filter((l) => l && !l.startsWith('#') && l.includes('='))
+			.map((l) => {
+				const i = l.indexOf('=')
+				return [l.slice(0, i).trim(), l.slice(i + 1).trim()]
+			})
+	)
+}
 
 // Dev-DB credentials; overridable so the same suite runs against another seed.
 export const CREDS = {

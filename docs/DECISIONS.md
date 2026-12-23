@@ -18,7 +18,7 @@
 |---|----------|-----------|
 | 1 | **MCP / tools** | **Full v1.** `mcp_servers` + `tenant_mcp_servers` + per-(role×space) tool-allow-list tables in the F1 cut; wire the orphan `mcp_servers.jsonl` seed; Admin **Tools & MCP** screen (register servers, edit allow-lists). The gateway enforces the allow-list **at tool-call time** (server-side, not UI-only): SSRF-filter `http/sse` tools, sandbox `stdio` tools. |
 | 2 | **Programmatic API keys** | **Full v1, owned by the Organization screen** (move from Billing). `api_keys` authenticate an **identity** — a person or a `service_account` — with a hashed secret + public prefix, capability scope, rate-limit, rotate/revoke, **reveal-once** issuance. **No budget is attached to a key** (see §2 W2): budget is a property of the caller's identity in the role/budget hierarchy, resolved + enforced at execution time; multiple keys for one identity share that identity's budget. A `service_account` is itself a node in the hierarchy (its own `budget_nodes` leaf, `kind='service'`). |
-| 3 | **Agents & Workflows** | **The ENTIRE Workflows module is v2 — design-only screens in v1** (confirmed 2026-07-23). Both **agent** workflows and **non-agent "flow"** workflows are v2: the mockup screens (`view-workflows.jsx` + `view-workflows-builder.jsx`) are *designed* in v1 but **non-functional / "v2 preview"** — no interactive create/run/persist, no runtime. **No** `plans`/`planned_tasks`/`planned_task_interactions` or any workflow-runtime tables in v1. **X2** owns them ("design in v1, runtime v2"). |
+| 3 | **Agents & Workflows** | **AMENDED — superseded by #37 (2026-10-06) and §12 (a) (2026-12-23): the agent runtime is v1, with a UI; the v1 minimum is listed in §12.** Original 2026-07-23 text, kept for the record: **The ENTIRE Workflows module is v2 — design-only screens in v1** (confirmed 2026-07-23). Both **agent** workflows and **non-agent "flow"** workflows are v2: the mockup screens (`view-workflows.jsx` + `view-workflows-builder.jsx`) are *designed* in v1 but **non-functional / "v2 preview"** — no interactive create/run/persist, no runtime. **No** `plans`/`planned_tasks`/`planned_task_interactions` or any workflow-runtime tables in v1. **X2** owns them ("design in v1, runtime v2"). |
 | 4 | **Role model** | **Full role + permission matrix, now.** Build `roles` / `role_permissions` / `profile_roles`; a single hierarchical tree drives **both** permissions and budgets; new Admin **permission-matrix** screen. This **replaces** the built fixed-six `profile_tenants.role` enum and **reworks all RLS role predicates**. Reconcile the three divergent mockup role vocabularies into this one model. |
 
 ## 2. Security posture (first-class — the "sure budgeted access" premise)
@@ -49,9 +49,9 @@ The built F1 schema currently has critical holes (any `authenticated` user can `
 
 Under-specified earlier; capturing the fuller vision. A dedicated **research-backed C5 design** + a **document-center design** (`design/rag-and-document-center.md`) are authored in step 4, assimilating current published best practices (hybrid/graph/vector retrieval, chunking, reranking, evaluation, contextual retrieval).
 
-- **Retrieval (v1, composable per space).** A robust, composable stack — not one mode: **classic (BM25/keyword) + dense vector + hybrid fusion**, **semantic / structure-aware chunking**, **contextual retrieval**, **cross-encoder rerank** (C5 service), with **GraphRAG** (entity/relation graph) and advanced modes (**RAPTOR**, **multi-vector/ColBERT**, **SQL-RAG/text-to-SQL**, **agentic** retrieve→reason→re-retrieve) selectable per space. **Default stack:** markdown-first parse → semantic/structural chunking → contextual retrieval + hybrid (dense+BM25) → cross-encoder rerank → grounded generation with citations. Playground exposes the selector + retrieval inspector; admins/space-owners set defaults (feature-governed, member experiments session-only).
+- **Retrieval (v1, composable per space).** A robust, composable stack — not one mode: **classic (BM25/keyword) + dense vector + hybrid fusion**, **semantic / structure-aware chunking**, **contextual retrieval**, **cross-encoder rerank** (C5 service), with **GraphRAG** (entity/relation graph) and advanced modes (**RAPTOR**, **multi-vector/ColBERT**, **SQL-RAG/text-to-SQL**, **agentic** retrieve→reason→re-retrieve) selectable per space *(advanced modes moved to v1.x — §12 (b))*. **Default stack:** markdown-first parse → semantic/structural chunking → contextual retrieval + hybrid (dense+BM25) → cross-encoder rerank → grounded generation with citations. Playground exposes the selector + retrieval inspector; admins/space-owners set defaults (feature-governed, member experiments session-only).
 - **Document center (v1 storage + management).** **Markdown-first ingestion**: parse **PDF / DOCX / PPTX / XLSX / images** into markdown (prose → md; tables → md + CSV; images/figures → extracted, captioned assets), **always keeping and referencing the original**. Tenant/space-scoped **object storage** (Supabase Storage / S3-style buckets) for originals + normalized artifacts. **Dedup** (content hash + lineage), **versioning** (re-upload = new version, history kept), collections/folders/tags, bulk actions, an ingestion-status pipeline (queued→parsing→chunking→embedding→ready/failed), and preview (rendered md / table-as-grid / image gallery).
-- **Ownership & collaboration.** Documents carry **ownership at multiple levels** — org / space / individual (via `documents.scope` + `owner_id` + space) — layered on the space+classification ACL. **Collaborative editing, comments, and corrections are a forward-looking capability: v2 runtime, design-only screens in v1.** Users interact **via chat**, and an **agent performs the actual edits/suggestions** to the document — this aligns with agents = design-only (v1) / runtime (v2). v1 designs the surfaces (comment threads, suggestion/correction review, a chat-to-edit panel, per-doc collaborators owner/editor/commenter/viewer); the agent-driven edit **runtime** ships with X2 in v2.
+- **Ownership & collaboration.** Documents carry **ownership at multiple levels** — org / space / individual (via `documents.scope` + `owner_id` + space) — layered on the space+classification ACL. **Collaborative editing, comments, and corrections are a forward-looking capability: v2 runtime, design-only screens in v1.** Users interact **via chat**, and an **agent performs the actual edits/suggestions** to the document — the agent runtime itself is v1 (§12 (a)), but this agent-driven edit runtime stays v2. v1 designs the surfaces (comment threads, suggestion/correction review, a chat-to-edit panel, per-doc collaborators owner/editor/commenter/viewer); the agent-driven edit **runtime** ships with X2 in v2.
 - **Tiering:** robust retrieval + markdown-first ingestion + storage/dedup/versioning/ownership = **v1**. Agent-driven collaborative editing runtime = **v2** (screens designed in v1).
 
 ## 3b. Quality signals, audit & interaction intelligence (C4 · O1/O2 · W3 · proposed new module C6)
@@ -59,12 +59,14 @@ Under-specified earlier; capturing the fuller vision. A dedicated **research-bac
 Capture **quality signals** on every interaction, **audit** them, and — forward-looking — use them to actively improve interaction quality via a component that sits **between the user and the gateway** as an optimizing go-between.
 
 - **Signal capture + audit (v1).** Every call/message records quality signals: **explicit** (user rating/thumb, accept/edit/retry, corrections) and **implicit/system** (grounding score, retrieval recall/precision, **LLM-as-judge** quality score, cost, latency, fallbacks taken, guardrail/policy hits, "why this model" trace). Persisted to a `quality_signals` store keyed to `inference_calls` / `messages`, streamed to the immutable audit ledger (O1) and rolled into analytics (O2). Governance application (masking, grounded-only, classification) emits signals too.
-- **Live surfacing (v1).** The Playground/Ask live meters (grounding / quality / cost / latency), the quality-judge toggle, and auto-tune-prompt already in the mockups are backed by this store.
-- **Interaction intelligence / go-between (v2, forward-looking).** An inference/optimization layer that consumes the signal history + a model of user & LLM responses to **mediate and improve conversations in-flight**: query rewriting/decomposition/HyDE, clarifying questions, applying learned user/space preferences, prompt auto-tuning, model-selection tuning — an adaptive go-between between the user and the system. **Agent-adjacent** (aligns with agents = design-only v1 / runtime v2): design the surfaces in v1, ship the adaptive runtime with X2 in v2.
+- **Live surfacing (v1).** The Playground/Ask live meters (grounding / quality / cost / latency), the quality-judge toggle, and auto-tune-prompt (now v2 — §12 (b)) already in the mockups are backed by this store.
+- **Interaction intelligence / go-between (v2, forward-looking).** An inference/optimization layer that consumes the signal history + a model of user & LLM responses to **mediate and improve conversations in-flight**: query rewriting/decomposition/HyDE, clarifying questions, applying learned user/space preferences, prompt auto-tuning, model-selection tuning — an adaptive go-between between the user and the system. **Agent-adjacent**: the agent runtime itself is v1 (§12 (a)), but this adaptive go-between stays v2 — design the surfaces in v1, ship the adaptive runtime in v2.
 - **Module placement (confirm in step 4):** default is a new **C6 "Quality signals & interaction intelligence"** (C-plane, in the request path) owning the signals contract + the v2 mediator, with the `quality_signals` store in F1 and audit/analytics in O1/O2 — alternative is to distribute it across C4/O1/O2 with no new module.
-- **Tiering:** signal capture + audit + live meters + judge/auto-tune toggles = **v1**. The adaptive go-between optimizer = **v2** (surfaces designed in v1).
+- **Tiering:** signal capture + audit + live meters + judge toggle = **v1**; prompt auto-tune = **v2** (§12 (b)). The adaptive go-between optimizer = **v2** (surfaces designed in v1).
 
 ## 3c. Sensitive structured data — compute without exposing (C5 · C4 · F3)
+
+*(Moved to v1.x — §12 (b).)*
 
 Problem: teams (e.g. accounts/payroll) want AI over sensitive tabular data, but sending raw account/salary/PII rows to an LLM (especially cloud) is unacceptable leakage. Approach — **the model sees the structure, not the values; the app does the math**:
 
@@ -107,7 +109,7 @@ Author the **full v1 surface**: **new screens** — Tools & MCP, API-keys/servic
 
 - `README.md` (repo + `docs/`): remove/resolve the four "Open decisions"; fix crate version/split-plane wording.
 - `modules/README.md`: fix the inverted D-plane dependency graph; mark X1/X2 resolved; add **C6** (module count 22 → **23**) with edges { C1, C4 } → C6 → O1/O2.
-- `modules/`: F1 (role matrix, retire group-ACL, ledger, credential vault + OAuth), F2 (RBAC matrix, RS256, device lifecycle), F3 (phase + KMS KEK + OAuth credential refresh), C1 (crate `v0.4.6`, RS256, gateway-mediated writes, API keys/identity), C2/C3 (crate reality, hard reserve), C4 (governance wrapper + **secret/PII redaction/DLP**, §2 W5), C5 (**research-backed** robust hybrid+graph+vector retrieval, semantic chunking, markdown-first **document center**, redact-at-rest, rerank service, §3a), D2/D3/D4 (crate names, embedded-Ollama, upstream trace fields, config-sync phase), W1 (Organization API keys + permission matrix + editable editors), W2 (document-center Library + design-only collaborative editing), X1 (resolved, in v1; **tool-egress redaction**), X2 (design-only; agent runtime powers v2 collaborative-edit + interaction-intelligence), O1/O2/O3 (audit integrity, quality signals/analytics, device fleet, feature 4-state), **new C6** (quality signals & interaction intelligence, §3b — placement to confirm).
+- `modules/`: F1 (role matrix, retire group-ACL, ledger, credential vault + OAuth), F2 (RBAC matrix, RS256, device lifecycle), F3 (phase + KMS KEK + OAuth credential refresh), C1 (crate `v0.4.6`, RS256, gateway-mediated writes, API keys/identity), C2/C3 (crate reality, hard reserve), C4 (governance wrapper + **secret/PII redaction/DLP**, §2 W5), C5 (**research-backed** robust hybrid+graph+vector retrieval, semantic chunking, markdown-first **document center**, redact-at-rest, rerank service, §3a), D2/D3/D4 (crate names, embedded-Ollama, upstream trace fields, config-sync phase), W1 (Organization API keys + permission matrix + editable editors), W2 (document-center Library + design-only collaborative editing), X1 (resolved, in v1; **tool-egress redaction**), X2 (agent runtime is v1 per #37 and §12 (a); collaborative-edit + interaction-intelligence stay v2), O1/O2/O3 (audit integrity, quality signals/analytics, device fleet, feature 4-state), **new C6** (quality signals & interaction intelligence, §3b — placement to confirm).
 - `specs/F1-data-model.md` + new `plans/F1-rework-plan.md`: §5 schema deltas.
 - `plans/`: fix crate `[patch]`/tags in 0/1b/2a; author **F3, C2, C3, C4, C5, D4, W1, W3, W5, O2, O3, X1** module docs→specs and **Phase 3/3.5/4/5** plans; reconcile the one canonical dependency graph. C5 spec is **research-backed** (§3a) and covers the document center + all retrieval modes.
 - Gateway-repo **issues** (create → implement → close, released via tag bump): per-step `plane`/execution-location on the trace; OAuth/bearer provider-credential support in `sensei-cloud-providers`; (later, optional) `RerankModel` trait.
@@ -268,3 +270,47 @@ directly. **That extraction is cancelled.**
 
 Detail and the work breakdown: `analysis/2026-09-17-gateway-features-to-torii-work.md`;
 screens and crate delta: `analysis/2026-09-17-seiki-torii-gateway-alignment.md`.
+
+## 12. Amendments — 2026-12-23 (v1 scope rulings, #66)
+
+Ruled by Jerry on 2026-12-23, from the v1 readiness assessment (2026-12-22). Where an earlier
+section disagrees, this section wins. Related decisions: #37 (C1, agent runtime in v1) and #38–#44
+(C2–C8: app split, registry content, mockup contradictions, spend model, gate authorization, worker
+model, X2 schema versus the orchestrator's registry/runs); #44 is why (a) retires X2's own design.
+
+**(a) Agent runtime — v1, with a minimum set.** #37 (closed 2026-10-06) made the agent runtime v1
+with a UI. That overrides §1 #3, which said agents and workflows were design-only; §1 #3 is now
+marked amended. The v1 minimum is:
+
+- #47 — gate and signal authorization (configured users or roles, else the task's issuer).
+- DLP and governance on agent egress — the §2 W5 redaction rules apply to everything an agent
+  sends out, the same as chat and tool calls.
+- #51 — one runtime: the run/agent HTTP API over the orchestrator (retires X2's own design).
+- #48 — always-on workers: at least one per tenant, never scaled to zero while runs are due.
+- #52 — the torii desktop run screens over that API (a subset of #52).
+
+Moved to **v1.x**: #50 (seiki drafts, versions and publishing) and the seiki registry, tool and
+binding editors (the seiki half of #52).
+
+**(b) Moved out of v1.**
+
+| Item | Now | Replaces |
+|---|---|---|
+| Advanced RAG modes — GraphRAG, RAPTOR, ColBERT, SQL-RAG, agentic retrieval | v1.x | §3a (listed as v1 modes selectable per space) |
+| Secure dataset compute (§3c) | v1.x | §3c |
+| SAML SSO and SCIM provisioning | v1.x | — |
+| Commercial billing (invoices, seats, pricing, payment provider) | v1.x | confirms §10.1 |
+| W5 marketing site | v1.x | confirms §6 ("separate, later") |
+| Web member console — members use the desktop app only in v1 | v1.x | — |
+| Domain-claim auto-join — v1 joins orgs by invite | v1.x | — |
+| Prompt auto-tune | v2 | §3b (auto-tune listed with the v1 toggles) |
+
+The rest of §3a's v1 retrieval stack is unchanged by this ruling.
+
+**(c) Platform provider keys for self-serve orgs.**
+
+- A self-serve org without its own provider keys (BYOK, F3) gets a **$0 platform allowance**.
+  In practice BYOK is required to make paid calls. This holds until a trial amount is set.
+- **Production must never silently fall back to the operator's env provider keys**
+  (`services/gateway/src/keys.rs`, `api_key_env`). A tenant with no BYOK key and no allowance
+  left gets a clear refusal, not a call billed to the operator.

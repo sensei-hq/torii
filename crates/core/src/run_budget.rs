@@ -163,7 +163,9 @@ const HEADROOM_MICRO_SQL: &str = "case when n.enforcement = 'hard' and n.cap_amo
      end";
 
 /// Lock the budget nodes `ids` in one order (by id), so two transactions sharing nodes cannot
-/// deadlock; every reservation and settle takes them this way.
+/// deadlock; every reservation and settle takes them this way. Under the locks, any node whose
+/// daily/weekly/monthly period has ended starts its new one (`governance.roll_budget_periods`), so
+/// the headroom read next and the spend recorded next belong to the current period.
 async fn lock_nodes(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
@@ -175,8 +177,13 @@ async fn lock_nodes(
     )
     .bind(tenant)
     .bind(ids)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    sqlx::query("select governance.roll_budget_periods($1, $2)")
+        .bind(tenant)
+        .bind(ids)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 

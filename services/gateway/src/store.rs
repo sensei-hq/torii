@@ -238,4 +238,54 @@ mod tests {
             .await
             .unwrap();
     }
+
+    /// The engine's cost basis rides on the ledger row, so a charge that is a presumption
+    /// (no pricing, no reported usage) reads as one, not as a measured cost; a row the engine
+    /// gave no basis for records none.
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn the_ledger_row_records_the_cost_basis() {
+        use gateway::types::cost::CostBasis;
+        let pool = pool().await;
+        let t = Uuid::new_v4();
+        sqlx::query(
+            "insert into core.tenants (id,name,slug,modified_by) values ($1,'basis',$2,'test')",
+        )
+        .bind(t)
+        .bind(format!("basis-{t}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let store = PgGatewayStore {
+            pool: pool.clone(),
+            tenant_id: t,
+        };
+        for (basis, want) in [
+            (Some(CostBasis::Priced), Some("priced")),
+            (Some(CostBasis::Unpriced), Some("unpriced")),
+            (Some(CostBasis::Unmetered), Some("unmetered")),
+            (Some(CostBasis::Presumed), Some("presumed")),
+            (Some(CostBasis::Unbilled), Some("unbilled")),
+            (None, None),
+        ] {
+            let mut c = call("openrouter", "m", None);
+            c.cost_basis = basis;
+            store.insert_inference_call(&c).await.expect("insert");
+            let (got,): (Option<String>,) = sqlx::query_as(
+                "select cost_basis::text from metering.inference_calls \
+                 where tenant_id = $1 and id = $2",
+            )
+            .bind(t)
+            .bind(c.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(got.as_deref(), want, "{basis:?}");
+        }
+        sqlx::query("delete from core.tenants where id=$1")
+            .bind(t)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }

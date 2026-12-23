@@ -1732,15 +1732,76 @@ pub struct AllowanceTarget {
     pub tenant_id: Uuid,
 }
 
+/// The operator preamble for platform-level RPCs: the caller holds `capability` in the
+/// **platform** tenant (`core.tenants.is_platform`). A tenant's own staff — whatever they hold in
+/// their own org — get 403. Fail-closed: a lookup error is a 403 too. Returns the operator's id.
+async fn authorize_operator(
+    state: &SharedState,
+    claims: &Claims,
+    capability: &str,
+) -> Result<Uuid, Box<Response>> {
+    let (caller_tenant, actor) = authorize(state, claims, capability).await?;
+    let is_platform: bool = sqlx::query_scalar(
+        "select coalesce((select is_platform from core.tenants where id = $1), false)",
+    )
+    .bind(caller_tenant)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(false);
+    if !is_platform {
+        return Err(Box::new(
+            (StatusCode::FORBIDDEN, "operator only").into_response(),
+        ));
+    }
+    Ok(actor)
+}
+
+/// A tenant's platform allowance as the operator sees it, or `None` when the tenant does not
+/// exist. A tenant without an allowance row reads as $0.
+async fn read_allowance(
+    pool: &sqlx::PgPool,
+    tenant: Uuid,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    let row: Option<(f64, f64, f64)> = sqlx::query_as(
+        "select coalesce(a.amount, 0)::float8, coalesce(a.spent_amount, 0)::float8, \
+                coalesce(a.reserved_amount, 0)::float8 \
+           from core.tenants t \
+           left join governance.platform_allowances a on a.tenant_id = t.id \
+          where t.id = $1",
+    )
+    .bind(tenant)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(amount, spent, reserved)| {
+        json!({
+            "tenant_id": tenant,
+            "amount": amount,
+            "spent": spent,
+            "reserved": reserved,
+            "remaining": (amount - spent - reserved).max(0.0),
+        })
+    }))
+}
+
 /// `POST /rpc/platform/allowances/get` — the operator's view of a tenant's platform allowance
-/// (DECISIONS §12 (c)).
+/// (DECISIONS §12 (c)): amount, spent, reserved and remaining, in USD. Operator only
+/// ([`authorize_operator`], `budget.write`).
 pub async fn platform_allowance_get(
-    Extension(_claims): Extension<Claims>,
-    State(_state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    State(state): State<SharedState>,
     Json(body): Json<AllowanceTarget>,
 ) -> Response {
-    let _ = body.tenant_id;
-    StatusCode::NOT_IMPLEMENTED.into_response()
+    if let Err(resp) = authorize_operator(&state, &claims, "budget.write").await {
+        return *resp;
+    }
+    match read_allowance(&state.pool, body.tenant_id).await {
+        Ok(Some(view)) => (StatusCode::OK, Json(view)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no such tenant").into_response(),
+        Err(e) => {
+            tracing::error!("platform_allowance_get: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1749,15 +1810,67 @@ pub struct SetAllowance {
     pub amount: f64,
 }
 
-/// `POST /rpc/platform/allowances/set` — the operator sets a tenant's platform allowance
-/// (DECISIONS §12 (c)).
+/// `POST /rpc/platform/allowances/set` — the operator sets a tenant's platform allowance, in USD
+/// (DECISIONS §12 (c)). Spend already recorded is kept, so lowering the amount below it leaves
+/// nothing remaining. Audited in the tenant (`platform.allowance.set`, with the new and previous
+/// amounts). Operator only ([`authorize_operator`], `budget.write`).
 pub async fn platform_allowance_set(
-    Extension(_claims): Extension<Claims>,
-    State(_state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    State(state): State<SharedState>,
     Json(body): Json<SetAllowance>,
 ) -> Response {
-    let _ = (body.tenant_id, body.amount);
-    StatusCode::NOT_IMPLEMENTED.into_response()
+    let actor = match authorize_operator(&state, &claims, "budget.write").await {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    };
+    if !body.amount.is_finite() || body.amount < 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "amount must be a finite, non-negative USD amount",
+        )
+            .into_response();
+    }
+    let previous = match read_allowance(&state.pool, body.tenant_id).await {
+        Ok(Some(view)) => view["amount"].as_f64().unwrap_or(0.0),
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such tenant").into_response(),
+        Err(e) => {
+            tracing::error!("platform_allowance_set: read: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+        }
+    };
+    let write = sqlx::query(
+        "insert into governance.platform_allowances (tenant_id, amount, modified_by) \
+         values ($1, $2::numeric, $3) \
+         on conflict (tenant_id) do update set \
+           amount = excluded.amount, modified_at = now(), modified_by = excluded.modified_by",
+    )
+    .bind(body.tenant_id)
+    .bind(body.amount)
+    .bind(actor.to_string())
+    .execute(&state.pool)
+    .await;
+    if let Err(e) = write {
+        tracing::error!("platform_allowance_set: {e}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+    }
+    audit_data(
+        &state,
+        body.tenant_id,
+        Some(actor),
+        "platform.allowance.set",
+        "tenant",
+        Some(body.tenant_id),
+        json!({ "amount": body.amount, "previous": previous }),
+    )
+    .await;
+    match read_allowance(&state.pool, body.tenant_id).await {
+        Ok(Some(view)) => (StatusCode::OK, Json(view)).into_response(),
+        _ => (
+            StatusCode::OK,
+            Json(json!({ "tenant_id": body.tenant_id, "amount": body.amount })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]

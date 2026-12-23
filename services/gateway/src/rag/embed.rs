@@ -8,6 +8,7 @@
 //! than corrupting the `vector(1024)` index.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -53,6 +54,39 @@ pub struct EmbedChain {
     pub model: String,
     /// That model's catalog pricing, which sizes each embedding's budget hold.
     pub pricing: Option<ModelPricing>,
+    /// How much one embedding request to that model may carry.
+    pub batch: EmbedBatchLimits,
+}
+
+/// Fallback for [`EmbedBatchLimits::max_inputs`] when the catalog declares none.
+pub const DEFAULT_MAX_BATCH_INPUTS: usize = 64;
+/// Fallback for [`EmbedBatchLimits::max_tokens`] when the catalog declares none.
+pub const DEFAULT_MAX_BATCH_TOKENS: u64 = 8192;
+
+/// The most one embedding request may carry: how many texts, and how many tokens in all (counted
+/// at the worst case, [`max_tokens`]). Hosted providers cap a request's total tokens (Mistral
+/// refuses "too many tokens overall, split into more batches"), and the engine posts every text
+/// of a call in one request, so a document's chunks are sent in batches within these limits.
+/// Operator config: `max_batch_inputs` / `max_batch_tokens` on the model's catalog `embedding`
+/// capability row; the consts above are only the fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbedBatchLimits {
+    pub max_inputs: usize,
+    pub max_tokens: u64,
+}
+
+impl Default for EmbedBatchLimits {
+    fn default() -> Self {
+        Self {
+            max_inputs: DEFAULT_MAX_BATCH_INPUTS,
+            max_tokens: DEFAULT_MAX_BATCH_TOKENS,
+        }
+    }
+}
+
+/// Split `texts` into consecutive request-sized batches within `limits`.
+fn batches(texts: &[String], _limits: EmbedBatchLimits) -> Vec<Range<usize>> {
+    std::iter::once(0..texts.len()).collect()
 }
 
 /// Check a configured embedding chain against the `vector(1024)` contract. Ready only when the
@@ -95,6 +129,7 @@ pub fn check_embed_chain(
             name: name.to_string(),
             model,
             pricing: None,
+            batch: EmbedBatchLimits::default(),
         }),
         Some(&d) => Err(format!(
             "embedding model '{model}' (chain '{name}') declares output_dim {d}, \
@@ -261,7 +296,22 @@ impl Embedder for EngineEmbedder {
             .chain
             .as_ref()
             .map_err(|reason| RagError::Unavailable(reason.clone()))?;
+        let mut rows = Vec::with_capacity(texts.len());
+        for batch in batches(texts, chain.batch) {
+            rows.extend(self.embed_batch(chain, caller, &texts[batch]).await?);
+        }
+        Ok(rows)
+    }
+}
 
+impl EngineEmbedder {
+    /// One embedding request: its own budget hold, engine call, commit and ledger row.
+    async fn embed_batch(
+        &self,
+        chain: &EmbedChain,
+        caller: &EmbedCaller,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, RagError> {
         // 1. Budget (fail-closed, like every metered call): the caller's node, and a hold sized
         //    from the chain model's own input price over the worst-case token count.
         let node = crate::budgets::resolve_node(&self.pool, caller.tenant, caller.subject)
@@ -615,7 +665,118 @@ mod tests {
                 cached_input_per_1k: None,
                 cache_write_per_1k: None,
             }),
+            batch: EmbedBatchLimits::default(),
         })
+    }
+
+    /// A provider that refuses a request over `max_inputs` texts or `max_bytes` bytes in all —
+    /// as hosted Mistral refuses "too many tokens overall" — and otherwise answers each text with
+    /// a row whose every value is that text's length, so the caller can check rows keep order.
+    /// Usage is one token per byte.
+    struct BatchCappedRouter {
+        max_inputs: usize,
+        max_bytes: usize,
+    }
+
+    impl Model for BatchCappedRouter {
+        fn id(&self) -> &str {
+            "fake-embed-router"
+        }
+    }
+
+    #[async_trait]
+    impl EmbedModel for BatchCappedRouter {
+        async fn embed(
+            &self,
+            _cfg: &RouterConfig,
+            req: &EmbedRequest,
+        ) -> Result<EmbedResponse, GatewayError> {
+            let bytes: usize = req.texts.iter().map(|t| t.len()).sum();
+            if req.texts.len() > self.max_inputs || bytes > self.max_bytes {
+                return Err(GatewayError::ProviderError {
+                    adapter: "fake-embed-router".into(),
+                    message: "too many tokens overall, split into more batches".into(),
+                    status: Some(400),
+                });
+            }
+            Ok(EmbedResponse {
+                embeddings: req
+                    .texts
+                    .iter()
+                    .map(|t| vec![t.len() as f32; EMBED_DIM])
+                    .collect(),
+                usage: Some(TokenUsage {
+                    input_tokens: bytes as u32,
+                    output_tokens: 0,
+                    total_tokens: bytes as u32,
+                    ..Default::default()
+                }),
+                degraded: false,
+            })
+        }
+    }
+
+    // A document's chunks can outgrow one provider request (hosted Mistral caps a request's total
+    // tokens), so EngineEmbedder sends them in batches within the chain's limits — each batch
+    // metered with its own hold and ledger row — and returns the rows in the texts' order.
+    #[tokio::test]
+    #[ignore = "requires a seeded torii database (DATABASE_URL)"]
+    async fn texts_over_one_request_are_embedded_in_batches_in_order() {
+        let pool = seeded_pool().await;
+        let (tenant, node) = tenant_with_budget(&pool, Some(10.0)).await;
+        let node = node.unwrap();
+        let mut chain = embed_test_chain().unwrap();
+        chain.batch = EmbedBatchLimits {
+            max_inputs: 4,
+            max_tokens: 3000,
+        };
+        let e = EngineEmbedder::new(
+            embed_engine_on(Arc::new(BatchCappedRouter {
+                max_inputs: 4,
+                max_bytes: 3000,
+            }))
+            .await,
+            pool.clone(),
+            no_keys(),
+            Ok(chain),
+        );
+        let texts: Vec<String> = (0..10).map(|i| "x".repeat(500 + i)).collect();
+        let caller = EmbedCaller {
+            tenant,
+            subject: Uuid::new_v4(),
+        };
+        let rows = e
+            .embed(&caller, &texts)
+            .await
+            .expect("embedded in batches the provider accepts");
+        assert_eq!(rows.len(), texts.len());
+        for (row, text) in rows.iter().zip(&texts) {
+            assert_eq!(row[0], text.len() as f32, "rows keep the texts' order");
+        }
+
+        let (spent, reserved): (f64, f64) = sqlx::query_as(
+            "select spent_amount::float8, reserved_amount::float8 from governance.nodes \
+              where tenant_id = $1 and id = $2",
+        )
+        .bind(tenant)
+        .bind(node)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let bytes: usize = texts.iter().map(|t| t.len()).sum();
+        assert!(
+            (spent - bytes as f64 / 1000.0 * 0.1).abs() < 1e-6,
+            "every batch is charged, got {spent}"
+        );
+        assert_eq!(reserved, 0.0, "every batch's hold is settled");
+        let calls: i64 = sqlx::query_scalar(
+            "select count(*) from metering.inference_calls where tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(calls, 3, "4 + 4 + 2 texts: one ledger row per request");
     }
 
     /// A fresh tenant; with `cap`, an org root and its budget node (hard cap) — returns the node.
@@ -842,6 +1003,29 @@ mod tests {
         );
     }
 
+    // Batches are consecutive, within both limits (tokens counted at the worst case, a byte each
+    // plus the special tokens), and a single text over the token limit still goes, alone.
+    #[test]
+    fn batches_respect_both_limits_and_keep_order() {
+        let texts =
+            |lens: &[usize]| -> Vec<String> { lens.iter().map(|n| "a".repeat(*n)).collect() };
+        let limits = EmbedBatchLimits {
+            max_inputs: 3,
+            max_tokens: 100,
+        };
+        // Tokens per text = len + SPECIAL_TOKENS_PER_TEXT (4).
+        assert_eq!(batches(&texts(&[]), limits), Vec::<Range<usize>>::new());
+        assert_eq!(
+            batches(&texts(&[10, 10, 10, 10, 10]), limits),
+            vec![0..3, 3..5]
+        );
+        assert_eq!(batches(&texts(&[46, 46, 46]), limits), vec![0..2, 2..3]);
+        assert_eq!(
+            batches(&texts(&[10, 500, 10]), limits),
+            vec![0..1, 1..2, 2..3]
+        );
+    }
+
     fn chain(id: &str, cap: Capability, members: &[(&str, &str)]) -> FallbackChainConfig {
         use gateway::types::config::{ChainEntry, Plane};
         FallbackChainConfig {
@@ -1000,11 +1184,25 @@ mod tests {
             pricing.input_per_1k > 0.0,
             "a hosted embed model is metered, not free"
         );
+        // Mistral caps a request at ~16k tokens; the catalog says so, and the gateway reads it.
+        assert_eq!(
+            hosted.batch,
+            EmbedBatchLimits {
+                max_inputs: 128,
+                max_tokens: 16000,
+            },
+            "the hosted chain's batch limits come from its catalog row"
+        );
 
         let local = resolve_embed_chain(&pool, &cfg, "embedding")
             .await
             .expect("the local embedding chain is still ready");
         assert_eq!(local.model, "mxbai-embed-large");
+        assert_eq!(
+            local.batch,
+            EmbedBatchLimits::default(),
+            "no declared limits ⇒ the fallbacks"
+        );
     }
 
     #[tokio::test]

@@ -5,8 +5,9 @@ set search_path to public, core, governance, extensions;
 -- are governance.nodes joined on org_unit_id. p_node is the caller's node id == its org_unit_id (DC-1),
 -- so the walk starts at that unit. Locks the cap rows on the ancestor path FOR UPDATE, verifies every
 -- HARD ancestor has headroom (cap - spent - reserved >= amount), bumps reserved_amount on the path, and
--- records a budget_hold that lapses after 5 minutes unless committed or released (lapsed holds on the
--- path are freed first, governance.expire_holds). Daily/weekly/monthly nodes whose period has ended are rolled over first
+-- records a budget_hold that lapses after 5 minutes unless committed, released or renewed (the gateway
+-- renews a live hold on its configured ttl, public.budget_extend_hold — 5 minutes is the fallback for
+-- a holder that never renews; lapsed holds on the path are freed first, governance.expire_holds). Daily/weekly/monthly nodes whose period has ended are rolled over first
 -- (governance.roll_budget_periods), so a cap applies per period. Serialized by the row locks → a hard cap cannot be exceeded even under
 -- concurrent calls. Raises check_violation when over cap.
 create or replace function public.budget_reserve(

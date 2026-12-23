@@ -619,6 +619,7 @@ begin;
     h1    uuid;
     h2    uuid;
     h3    uuid;
+    hx    uuid;
     n     int;
   begin
     -- every hold is given an expiry.
@@ -638,17 +639,21 @@ begin;
     if public.budget_expire_holds(t) <> 0 then
       raise exception 'FAIL: a second sweep expired holds again'; end if;
 
-    -- a commit that arrives after its hold expired records the spend once and frees nothing twice.
+    -- a commit that arrives after its hold expired records the spend once and frees nothing twice:
+    -- another live hold on the path keeps its reserve through the late commit.
+    hx := public.budget_reserve(t, usr, 0.3);
     perform public.budget_commit(t, h1, 0.2);
     perform public.budget_commit(t, h1, 0.2);
     perform public.budget_release(t, h1);
     if (select spent_amount from governance.nodes where id = org) <> 0.2
-       or (select reserved_amount from governance.nodes where id = org) <> 0
+       or (select reserved_amount from governance.nodes where id = org) <> 0.3
+       or (select reserved_amount from governance.nodes where id = usr) <> 0.3
        or (select status from public.budget_holds where id = h1) <> 'committed' then
-      raise exception 'FAIL: a late commit was lost or counted twice (spent %, reserved %, status %)',
+      raise exception 'FAIL: a late commit was lost, counted twice or freed a live hold (spent %, reserved %, status %)',
         (select spent_amount from governance.nodes where id = org),
         (select reserved_amount from governance.nodes where id = org),
         (select status from public.budget_holds where id = h1); end if;
+    perform public.budget_release(t, hx);
 
     -- a reserve frees lapsed holds on its path before it checks headroom, without the sweep.
     h2 := public.budget_reserve(t, usr, 0.7);
@@ -658,6 +663,12 @@ begin;
        or (select reserved_amount from governance.nodes where id = org) <> 0.7 then
       raise exception 'FAIL: a reserve did not free a lapsed hold on its path (reserved %)',
         (select reserved_amount from governance.nodes where id = org); end if;
+
+    -- what every node holds in reserve is what its active holds add up to.
+    if exists (select 1 from governance.nodes n where n.id in (org, usr)
+                 and n.reserved_amount <> coalesce((select sum(h.amount) from public.budget_holds h
+                   where h.tenant_id = t and h.status = 'active' and n.id = any(h.path_node_ids)), 0)) then
+      raise exception 'FAIL: a node reserves more or less than its active holds'; end if;
 
     raise notice 'C3 hold expiry: sweep, late commit, expiry inside reserve ✓';
   end $$;
@@ -740,3 +751,70 @@ end $$;
   drop extension dblink;
 \endif
 \echo 'BUDGET HOLD EXPIRY CONCURRENCY TEST PASSED'
+
+\echo '== C3 hold expiry under concurrency: a hold committed while the sweep waits for its path is not freed again =='
+-- The sweep picks the lapsed holds, then waits for the path lock. Session A holds that lock and
+-- commits one of those holds meanwhile; once the sweep gets the lock it must leave that hold alone.
+select not exists (select 1 from pg_extension where extname = 'dblink') as made_dblink \gset
+create extension if not exists dblink with schema extensions;
+\set cleanup 'set session_replication_role = replica; delete from public.budget_holds where budget_node_id = ''b0d0e000-0000-0000-0000-0000000001a2''; delete from governance.nodes where id in (''b0d0e000-0000-0000-0000-0000000001a1'',''b0d0e000-0000-0000-0000-0000000001a2''); delete from core.org_units where id in (''b0d0e000-0000-0000-0000-0000000001a2'',''b0d0e000-0000-0000-0000-0000000001a1''); set session_replication_role = origin;'
+:cleanup
+insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000001a1',(select id from core.org_units where tenant_id='00000000-0000-0000-0000-000000000000' and parent_id is null),1,'TtlSnapOrg',false,'t'),
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000001a2','b0d0e000-0000-0000-0000-0000000001a1',3,'TtlSnapUser',true,'t');
+insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,enforcement,modified_by) values
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000001a1','b0d0e000-0000-0000-0000-0000000001a1',10,'hard','t'),
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000001a2','b0d0e000-0000-0000-0000-0000000001a2',null,'hard','t');
+do $$
+declare
+  org     constant uuid := 'b0d0e000-0000-0000-0000-0000000001a1';
+  conn    constant text := format('dbname=%s user=%s', current_database(), current_user);
+  reserve constant text := 'select public.budget_reserve(''00000000-0000-0000-0000-000000000000'',''b0d0e000-0000-0000-0000-0000000001a2'',%s)::text';
+  h1      uuid;
+  h2      uuid;
+  r       text;
+begin
+  perform extensions.dblink_connect('snap_a', conn);
+  perform extensions.dblink_connect('snap_b', conn);
+
+  select h::uuid into h1 from extensions.dblink('snap_b', format(reserve, '1')) as x(h text);
+  select h::uuid into h2 from extensions.dblink('snap_b', format(reserve, '2')) as x(h text);
+  perform * from extensions.dblink('snap_b', format('update public.budget_holds set expires_at = now() - interval ''1 second'' where id = %L', h1)) as x(s text);
+
+  -- A holds the path lock (every node of h1's path, in id order, as commit takes it).
+  perform * from extensions.dblink('snap_a', 'begin') as x(s text);
+  perform * from extensions.dblink('snap_a', format('select n.id::text from governance.nodes n join public.budget_holds h on n.id = any(h.path_node_ids) where h.id = %L order by n.id for update of n', h1)) as x(s text);
+
+  -- the sweep has picked h1 and waits for the path.
+  perform extensions.dblink_send_query('snap_b', 'select public.budget_expire_holds(''00000000-0000-0000-0000-000000000000'')::text');
+  perform pg_sleep(0.3);
+  if extensions.dblink_is_busy('snap_b') = 0 then
+    raise exception 'FAIL: the sweep did not wait for a locked path'; end if;
+
+  -- A commits h1 meanwhile and lets the path go.
+  perform * from extensions.dblink('snap_a', format('select public.budget_commit(''00000000-0000-0000-0000-000000000000'',%L,0.5)::text', h1)) as x(s text);
+  perform * from extensions.dblink('snap_a', 'commit') as x(s text);
+
+  select x.r into r from extensions.dblink_get_result('snap_b') as x(r text);
+  perform * from extensions.dblink_get_result('snap_b') as x(r text);
+
+  perform extensions.dblink_disconnect('snap_a');
+  perform extensions.dblink_disconnect('snap_b');
+
+  if r <> '0'
+     or (select status from public.budget_holds where id = h1) <> 'committed'
+     or (select spent_amount from governance.nodes where id = org) <> 0.5
+     or (select reserved_amount from governance.nodes where id = org) <> 2 then
+    raise exception 'FAIL: a hold committed while the sweep waited was freed again (expired %, status %, spent %, reserved %)',
+      r,
+      (select status from public.budget_holds where id = h1),
+      (select spent_amount from governance.nodes where id = org),
+      (select reserved_amount from governance.nodes where id = org); end if;
+
+  raise notice 'C3 hold expiry: a hold settled while the sweep waits is left alone ✓';
+end $$;
+:cleanup
+\if :made_dblink
+  drop extension dblink;
+\endif
+\echo 'BUDGET HOLD EXPIRY SNAPSHOT TEST PASSED'

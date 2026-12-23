@@ -5,7 +5,8 @@ set search_path to public, core, governance, extensions;
 -- are governance.nodes joined on org_unit_id. p_node is the caller's node id == its org_unit_id (DC-1),
 -- so the walk starts at that unit. Locks the cap rows on the ancestor path FOR UPDATE, verifies every
 -- HARD ancestor has headroom (cap - spent - reserved >= amount), bumps reserved_amount on the path, and
--- records a budget_hold. Daily/weekly/monthly nodes whose period has ended are rolled over first
+-- records a budget_hold that lapses after 5 minutes unless committed or released (lapsed holds on the
+-- path are freed first, governance.expire_holds). Daily/weekly/monthly nodes whose period has ended are rolled over first
 -- (governance.roll_budget_periods), so a cap applies per period. Serialized by the row locks → a hard cap cannot be exceeded even under
 -- concurrent calls. Raises check_violation when over cap.
 create or replace function public.budget_reserve(
@@ -56,11 +57,10 @@ begin
     raise exception 'budget node % not found', p_node using errcode = 'no_data_found';
   end if;
 
-  -- Lock the whole path FOR UPDATE, in id order (serializes racers; every path lock takes this order).
-  perform 1 from governance.nodes
-   where tenant_id = p_tenant and id = any(v_path)
-   order by id
-   for update;
+  -- Lock the whole path FOR UPDATE, in id order (serializes racers; every path lock takes this order),
+  -- and free the holds on it that lapsed without being committed or released, so headroom held by an
+  -- abandoned call comes back before it is checked (governance.expire_holds).
+  perform governance.expire_holds(p_tenant, v_path);
 
   -- A node whose period has ended starts a new one before its headroom is checked (spend archived,
   -- spent_amount zeroed) — under the path lock, so concurrent reserves reset a period exactly once.
@@ -95,5 +95,5 @@ grant execute on function public.budget_reserve(uuid, uuid, numeric, text) to se
 
 comment on function public.budget_reserve is
 'C3/RW7: concurrency-safe hard-cap reserve (§D Phase 5: ancestor path from core.org_units.parent_id,
-caps from governance.nodes via org_unit_id). Locks the ancestor path, rolls over nodes whose period
-has ended, checks headroom at every hard node, records a budget_hold. service_role only.';
+caps from governance.nodes via org_unit_id). Locks the ancestor path, frees lapsed holds on it, rolls
+over nodes whose period has ended, checks headroom at every hard node, records a budget_hold. service_role only.';

@@ -54,8 +54,10 @@ router is left, `/v1/chat`, `/v1/chat/stream`, `/v1/ask` and the tool loop answe
 `403 {"code":"provider_not_connected"}` (DECISIONS §12 (c)). The boot log reports the allowance and how
 many key-requiring routers have an operator key (`keys: operator-key allowance: none; 0/N …`). Each
 call's stored trace records whose credential served every attempt (`credential_source`: `caller` or
-`operator`), never the value. Platform-internal calls that carry no tenant credential (the C6 judge,
-RAG embedding) get no operator env key for a router outside the allowance either.
+`operator`), never the value. The C6 judge (`POST /v1/judge` and the auto-judge) is a tenant call
+like `/v1/chat`: it runs on the tenant's own credentials and within its platform allowance. RAG
+embeddings carry no tenant to charge, so they are never served on an operator key: every router the
+allowance covers is excluded from them (point `TORII_EMBED_CHAIN` at a keyless router).
 
 ### Platform allowance
 
@@ -65,12 +67,17 @@ estimate is reserved against `amount - spent - reserved` in one conditional UPDA
 cover it, the operator-key routers are excluded from the call, and a call left with nothing to serve
 it answers `403 {"code":"platform_allowance_exhausted"}`. After the call the hold settles with the
 cost the operator key actually served (a call on the tenant's own key or a keyless router charges
-nothing). A tenant with no allowance row reads as $0.
+nothing); an operator-served call whose cost is unknown (an unpriced model, or no usage reported)
+is charged the whole hold. A call abandoned before it settles (the client disconnects) settles on
+drop and is charged the whole hold, since the provider may already have served it. A tenant with no
+allowance row reads as $0.
 
 The operator (a member of the platform tenant holding `budget.write`) reads and sets a tenant's
 allowance with `POST /rpc/platform/allowances/get` `{tenant_id}` (amount, spent, reserved, remaining)
-and `POST /rpc/platform/allowances/set` `{tenant_id, amount}`; each change is audited in the tenant as
-`platform.allowance.set` with the new and previous amounts. Anyone else gets 403.
+and `POST /rpc/platform/allowances/set` `{tenant_id, amount, release_holds?}`; each change is audited
+in the tenant as `platform.allowance.set` with the new and previous amounts. `release_holds: true`
+sets `reserved` to 0, for holds left by a gateway that stopped mid-call (holds do not expire on their
+own); the amount released is in the audit row. Anyone else gets 403.
 
 A call refused for want of a usable provider (`provider_not_connected`,
 `platform_allowance_exhausted`, `credential_service_unavailable`) is recorded in the tenant's audit

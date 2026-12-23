@@ -81,6 +81,45 @@ pub async fn resolve_node(pool: &PgPool, tenant: Uuid, subject: Uuid) -> Result<
     root.ok_or(BudgetError::NoNode)
 }
 
+/// How budget holds are kept and settled (operator config). Stub — see the following commit.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoldPolicy {
+    /// How long a hold lives past its last renewal.
+    pub ttl: Duration,
+    /// How a commit is retried through transient failures.
+    pub commit_retry: RetryPolicy,
+}
+
+/// How long, and how often, a settle is retried. Stub — see the following commit.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetryPolicy {
+    pub window: Duration,
+    pub first_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl HoldPolicy {
+    pub fn from_lookup(_get: impl Fn(&str) -> Option<String>) -> Self {
+        Self::default()
+    }
+}
+
+impl Default for HoldPolicy {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_secs(300),
+            commit_retry: RetryPolicy {
+                window: Duration::from_millis(700),
+                first_backoff: SETTLE_BACKOFF,
+                max_backoff: Duration::from_millis(400),
+            },
+        }
+    }
+}
+
 /// A reserved budget hold. Settle it exactly once: [`Hold::commit`] with the actual spend, or
 /// [`Hold::release`] when the call failed.
 ///
@@ -111,6 +150,25 @@ impl Hold {
             tracing::error!(hold = %id, "budgets: commit failed after retries, spend not recorded: {e}");
         }
         res
+    }
+
+    /// Run the metered call and settle the hold with its outcome. Stub — see the following commit.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn run<T, E, F, C>(self, call: F, cost: C) -> Result<T, E>
+    where
+        F: std::future::Future<Output = Result<T, E>> + Send + 'static,
+        C: FnOnce(&T) -> f64 + Send + 'static,
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        let out = call.await;
+        match &out {
+            Ok(v) => {
+                let _ = self.commit(cost(v)).await;
+            }
+            Err(_) => self.release().await,
+        }
+        out
     }
 
     /// Release the hold without spending — frees the reserved headroom.
@@ -161,6 +219,18 @@ pub async fn reserve(
     node: Uuid,
     amount: f64,
     idem: Option<&str>,
+) -> Result<Hold, BudgetError> {
+    reserve_with(pool, tenant, node, amount, idem, HoldPolicy::default()).await
+}
+
+/// [`reserve`] under an explicit hold policy. Stub — see the following commit.
+pub async fn reserve_with(
+    pool: &PgPool,
+    tenant: Uuid,
+    node: Uuid,
+    amount: f64,
+    idem: Option<&str>,
+    _policy: HoldPolicy,
 ) -> Result<Hold, BudgetError> {
     let res =
         sqlx::query_scalar::<_, Uuid>("select public.budget_reserve($1, $2, $3::numeric, $4)")
@@ -226,6 +296,35 @@ where
             r => return r,
         }
     }
+}
+
+/// Run a settle under a retry policy. Stub — see the following commit.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn retry_for<F, Fut>(_policy: RetryPolicy, op: F) -> Result<(), sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), sqlx::Error>>,
+{
+    with_retry(op).await
+}
+
+/// Commit within the retry window, then keep trying. Stub — see the following commit.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn commit_or_park<F, Fut>(
+    policy: RetryPolicy,
+    _park_every: Duration,
+    op: F,
+    done: impl FnOnce() + Send + 'static,
+) -> Result<(), sqlx::Error>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), sqlx::Error>> + Send,
+{
+    let res = retry_for(policy, op).await;
+    if res.is_ok() {
+        done();
+    }
+    res
 }
 
 async fn commit(pool: &PgPool, tenant: Uuid, hold: Uuid, actual: f64) -> Result<(), sqlx::Error> {
@@ -309,11 +408,20 @@ mod tests {
         assert!(!is_transient(&sqlx::Error::PoolClosed));
     }
 
+    /// A quick policy for tests: retry for `window`, backing off 5ms doubling to 20ms.
+    fn quick(window: Duration) -> RetryPolicy {
+        RetryPolicy {
+            window,
+            first_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+        }
+    }
+
     #[tokio::test]
-    async fn a_settle_is_retried_through_transient_failures() {
+    async fn a_settle_is_retried_through_transient_failures_for_the_whole_window() {
         let calls = AtomicU32::new(0);
-        let res = with_retry(|| async {
-            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+        let res = retry_for(quick(Duration::from_secs(5)), || async {
+            if calls.fetch_add(1, Ordering::SeqCst) < 8 {
                 Err(io_error())
             } else {
                 Ok(())
@@ -321,13 +429,13 @@ mod tests {
         })
         .await;
         assert!(res.is_ok(), "{res:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
     }
 
     #[tokio::test]
-    async fn a_settle_is_not_retried_on_a_permanent_error_and_gives_up_eventually() {
+    async fn a_settle_is_not_retried_on_a_permanent_error_and_gives_up_when_the_window_ends() {
         let calls = AtomicU32::new(0);
-        let res = with_retry(|| async {
+        let res = retry_for(quick(Duration::from_secs(5)), || async {
             calls.fetch_add(1, Ordering::SeqCst);
             Err(sqlx::Error::RowNotFound)
         })
@@ -335,18 +443,76 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        let calls = AtomicU32::new(0);
-        let res = with_retry(|| async {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(io_error())
-        })
-        .await;
+        let window = Duration::from_millis(150);
+        let started = std::time::Instant::now();
+        let res = retry_for(quick(window), || async { Err(io_error()) }).await;
+        let took = started.elapsed();
         assert!(res.is_err());
+        assert!(took >= window, "gave up after {took:?}, before the window");
         assert!(
-            calls.load(Ordering::SeqCst) > 1,
-            "a transient failure was not retried"
+            took < window + Duration::from_millis(500),
+            "kept going {took:?}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), SETTLE_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn a_commit_still_failing_after_the_window_keeps_being_retried_until_it_lands() {
+        let calls = std::sync::Arc::new(AtomicU32::new(0));
+        let landed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (c, l) = (calls.clone(), landed.clone());
+        let res = commit_or_park(
+            quick(Duration::from_millis(50)),
+            Duration::from_millis(20),
+            move || {
+                let c = c.clone();
+                async move {
+                    if c.fetch_add(1, Ordering::SeqCst) < 15 {
+                        Err(io_error())
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            move || l.store(true, Ordering::SeqCst),
+        )
+        .await;
+        assert!(res.is_err(), "the caller hears the commit is not in yet");
+        for _ in 0..100 {
+            if landed.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            landed.load(Ordering::SeqCst),
+            "the commit was given up on (tried {} times)",
+            calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 16);
+    }
+
+    #[test]
+    fn the_hold_policy_is_operator_config_with_fallbacks() {
+        let p = HoldPolicy::from_lookup(|k| match k {
+            "TORII_BUDGET_HOLD_TTL_SECS" => Some("90".into()),
+            "TORII_BUDGET_COMMIT_RETRY_SECS" => Some("600".into()),
+            _ => None,
+        });
+        assert_eq!(p.ttl, Duration::from_secs(90));
+        assert_eq!(p.commit_retry.window, Duration::from_secs(600));
+
+        // unset, unparsable or zero values fall back to the defaults.
+        let d = HoldPolicy::from_lookup(|k| match k {
+            "TORII_BUDGET_HOLD_TTL_SECS" => Some("0".into()),
+            "TORII_BUDGET_COMMIT_RETRY_SECS" => Some("soon".into()),
+            _ => None,
+        });
+        assert_eq!(d, HoldPolicy::from_lookup(|_| None));
+        assert_eq!(d.ttl, Duration::from_secs(300));
+        assert!(
+            d.commit_retry.window >= Duration::from_secs(60),
+            "the default commit window rides out a database restart"
+        );
     }
 
     // ── live-DB holds. Ignored by default:
@@ -488,6 +654,89 @@ mod tests {
         hold.release().await;
         assert_eq!(hold_status(&pool, t, id).await, "released");
         assert_eq!(amounts(&pool, t, node).await, (0.0, 0.5));
+    }
+
+    async fn expires_in(pool: &PgPool, tenant: Uuid, hold: Uuid) -> f64 {
+        sqlx::query_scalar(
+            "select extract(epoch from expires_at - now())::float8 from public.budget_holds \
+              where tenant_id = $1 and id = $2",
+        )
+        .bind(tenant)
+        .bind(hold)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn a_live_hold_is_renewed_on_its_ttl_and_outlives_it() {
+        let pool = pool().await;
+        let (t, node) = tenant_with_node(&pool, 1.0).await;
+        let policy = HoldPolicy {
+            ttl: Duration::from_secs(3),
+            ..HoldPolicy::default()
+        };
+        let hold = reserve_with(&pool, t, node, 0.9, None, policy)
+            .await
+            .expect("reserve");
+        let id = hold.id;
+
+        // the configured ttl applies, not the database's fallback.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let left = expires_in(&pool, t, id).await;
+        assert!(left <= 3.0, "hold expires in {left}s, not on its 3s ttl");
+
+        // well past its ttl, the call is still running: the hold is renewed, so neither the sweep
+        // nor another reserve frees its headroom.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let _ = expire_lapsed_holds(&pool).await.expect("sweep");
+        assert_eq!(hold_status(&pool, t, id).await, "active");
+        assert!(
+            matches!(
+                reserve(&pool, t, node, 0.9, None).await,
+                Err(BudgetError::Exceeded)
+            ),
+            "a reserve took the headroom of a live hold"
+        );
+        assert_eq!(amounts(&pool, t, node).await, (0.9, 0.0));
+
+        hold.release().await;
+        assert_eq!(hold_status(&pool, t, id).await, "released");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn a_metered_call_is_charged_even_when_its_caller_goes_away() {
+        let pool = pool().await;
+        let (t, node) = tenant_with_node(&pool, 10.0).await;
+        let hold = reserve(&pool, t, node, 1.5, None).await.expect("reserve");
+        let id = hold.id;
+
+        // the provider call is under way when the request is dropped.
+        let call = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok::<f64, ()>(0.25)
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(50), hold.run(call, |c| *c)).await;
+
+        await_status(&pool, t, id, "committed").await;
+        assert_eq!(amounts(&pool, t, node).await, (0.0, 0.25));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn a_metered_call_that_fails_releases_its_hold() {
+        let pool = pool().await;
+        let (t, node) = tenant_with_node(&pool, 10.0).await;
+        let hold = reserve(&pool, t, node, 1.5, None).await.expect("reserve");
+        let id = hold.id;
+        let out = hold
+            .run(async { Err::<f64, &str>("upstream") }, |c| *c)
+            .await;
+        assert_eq!(out, Err("upstream"));
+        await_status(&pool, t, id, "released").await;
+        assert_eq!(amounts(&pool, t, node).await, (0.0, 0.0));
     }
 
     #[tokio::test]

@@ -87,16 +87,17 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
     // Judge inference on the `judge` chain (local, $0). gemma4 is a REASONING model — it
     // needs enough output budget to finish its chain-of-thought and emit the final score,
     // else `content` comes back empty (ollama puts the CoT in `reasoning`).
+    let prompt = judge_prompt(question, answer);
+    // The worst case of one judge call (~4 chars/token, as the chat reserve estimates it): what
+    // a call whose cost is unknown is charged.
+    let worst_case = crate::budgets::estimate((prompt.chars().count() / 4) as u32, 512);
     let ireq = InferenceRequest {
         capability: Capability::TextChat,
         model: None,
         router: None,
         chain: Some("judge".to_string()),
         payload: Payload::Chat {
-            messages: vec![Message::text(
-                MessageRole::User,
-                judge_prompt(question, answer),
-            )],
+            messages: vec![Message::text(MessageRole::User, prompt)],
             system: None,
             max_tokens: Some(512),
             temperature: None,
@@ -139,12 +140,7 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
     for _ in 0..2 {
         match state.gateway.execute(&ireq).await {
             Ok(r) => {
-                cost += r
-                    .actual_cost
-                    .as_ref()
-                    .map(|c| c.total_cost)
-                    .or_else(|| r.estimated_cost.as_ref().map(|e| e.estimated))
-                    .unwrap_or(0.0);
+                cost += crate::routes::chat::metered_cost(&r, worst_case);
                 raw = r.content.clone().unwrap_or_default();
                 score = parse_score(&raw);
                 last = Some(r);

@@ -180,22 +180,31 @@ pub struct Hold {
     pool: PgPool,
     tenant: Uuid,
     id: Uuid,
+    /// The USD amount reserved — the call's worst case.
+    amount: f64,
     policy: HoldPolicy,
     renewal: Option<tokio::task::AbortHandle>,
     settled: bool,
 }
 
 impl Hold {
-    fn new(pool: PgPool, tenant: Uuid, id: Uuid, policy: HoldPolicy) -> Self {
+    fn new(pool: PgPool, tenant: Uuid, id: Uuid, amount: f64, policy: HoldPolicy) -> Self {
         let renewal = Some(spawn_renewal(pool.clone(), tenant, id, policy));
         Hold {
             pool,
             tenant,
             id,
+            amount,
             policy,
             renewal,
             settled: false,
         }
+    }
+
+    /// The USD amount this hold reserved: the call's worst case, and what a call whose cost is
+    /// unknown is charged.
+    pub fn amount(&self) -> f64 {
+        self.amount
     }
 
     /// Run the metered provider call and settle the hold with its outcome — commit `cost` of a
@@ -368,7 +377,7 @@ pub async fn reserve_with(
             .fetch_one(pool)
             .await;
     match res {
-        Ok(id) => Ok(Hold::new(pool.clone(), tenant, id, policy)),
+        Ok(id) => Ok(Hold::new(pool.clone(), tenant, id, amount, policy)),
         Err(e) => {
             // 23514 = check_violation — raised by budget_reserve over a hard cap.
             if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23514") {

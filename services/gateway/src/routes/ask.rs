@@ -288,8 +288,11 @@ pub async fn ask(
     // The call runs with its hold: committed or released even if the request goes away.
     let start = Instant::now();
     let gw = std::sync::Arc::clone(&state.gateway);
+    let held = hold.amount();
     let exec = hold
-        .run(async move { gw.execute(&ireq).await }, metered_cost)
+        .run(async move { gw.execute(&ireq).await }, move |r| {
+            metered_cost(r, held)
+        })
         .await;
     let duration_ms = start.elapsed().as_millis() as u64;
     let resp = match exec {
@@ -309,7 +312,7 @@ pub async fn ask(
         }
     };
     let model = resp.model.clone();
-    let cost_usd = metered_cost(&resp);
+    let cost_usd = metered_cost(&resp, held);
     let input_tokens = resp.usage.as_ref().map(|u| u.input_tokens);
     let output_tokens = resp.usage.as_ref().map(|u| u.output_tokens);
 

@@ -450,13 +450,28 @@ fn error_response(code: StatusCode, msg: &str) -> Response {
         })
 }
 
-/// What a served call cost: the provider-reported actual, else the engine's estimate, else 0.
-pub(crate) fn metered_cost(resp: &InferenceResponse) -> f64 {
-    resp.actual_cost
-        .as_ref()
-        .map(|c| c.total_cost)
-        .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-        .unwrap_or(0.0)
+/// What a served call is charged, given `held` — the worst case reserved for it.
+///
+/// A call served on the local plane costs nothing. Otherwise the engine's cost basis decides:
+/// a priced call is charged what it cost, a call that failed before anything could be billed
+/// nothing, and a call whose cost is unknown — no pricing, no reported usage, or a billing
+/// outcome the engine cannot know — is charged the larger of the reserved worst case and the
+/// engine's own presumption, never $0. A response without an attribution (one the engine did
+/// not build) is charged its reported cost, else the reserved worst case.
+pub(crate) fn metered_cost(resp: &InferenceResponse, held: f64) -> f64 {
+    use gateway::types::cost::CostBasis;
+    if torii_core::metering::served_plane(&resp.attempts) == "local" {
+        return 0.0;
+    }
+    let Some(a) = resp.attribution.as_deref() else {
+        return resp.actual_cost.as_ref().map_or(held, |c| c.total_cost);
+    };
+    let presumed = a.charged_usd_micros as f64 / 1_000_000.0;
+    match a.cost_basis {
+        CostBasis::Priced => a.cost.as_ref().map_or(presumed, |c| c.total_cost),
+        CostBasis::Unbilled => 0.0,
+        CostBasis::Unpriced | CostBasis::Unmetered | CostBasis::Presumed => held.max(presumed),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -493,8 +508,11 @@ pub async fn post_chat(
     // the hold released if inference failed — and completes even if this request goes away.
     let start = Instant::now();
     let gw = Arc::clone(&state.gateway);
+    let held = hold.amount();
     let exec = hold
-        .run(async move { gw.execute(&ireq).await }, metered_cost)
+        .run(async move { gw.execute(&ireq).await }, move |r| {
+            metered_cost(r, held)
+        })
         .await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -524,7 +542,7 @@ pub async fn post_chat(
         }
     };
     let model = resp.model.clone();
-    let cost_usd = metered_cost(&resp);
+    let cost_usd = metered_cost(&resp, held);
     let input_tokens = resp.usage.as_ref().map(|u| u.input_tokens);
     let output_tokens = resp.usage.as_ref().map(|u| u.output_tokens);
 
@@ -745,12 +763,7 @@ pub async fn post_chat_stream(
                 });
                 let _ = tx.send(Ok(sse_data(&chunk))).await;
 
-                let cost_usd = resp
-                    .actual_cost
-                    .as_ref()
-                    .map(|c| c.total_cost)
-                    .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-                    .unwrap_or(0.0);
+                let cost_usd = metered_cost(&resp, hold.amount());
 
                 // Emit done event with metadata
                 let done_chunk = serde_json::json!({
@@ -1088,8 +1101,11 @@ impl ModelTurn for GatewayModelTurn<'_> {
         // The turn runs with its hold: committed or released even if the request goes away.
         let start = Instant::now();
         let gw = Arc::clone(&self.state.gateway);
+        let held = hold.amount();
         let exec = hold
-            .run(async move { gw.execute(&ireq).await }, metered_cost)
+            .run(async move { gw.execute(&ireq).await }, move |r| {
+                metered_cost(r, held)
+            })
             .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let resp = match exec {
@@ -1097,7 +1113,7 @@ impl ModelTurn for GatewayModelTurn<'_> {
             Err(e) => return Err(tools::ToolError::Transport(format!("engine: {e}"))),
         };
 
-        let cost = metered_cost(&resp);
+        let cost = metered_cost(&resp, held);
         *self.total_cost.lock().unwrap() += cost;
         if let Some(m) = &resp.model {
             *self.last_model.lock().unwrap() = Some(m.clone());
@@ -1504,9 +1520,10 @@ mod tests {
     fn an_unpriced_cloud_call_is_never_charged_zero() {
         use gateway::types::{config::Plane, cost::CostBasis};
         let resp = served(Plane::Cloud, CostBasis::Unpriced, None, 0);
-        assert!(
-            metered_cost(&resp) > 0.0,
-            "an unpriced cloud call charged $0"
+        assert_eq!(
+            metered_cost(&resp, 0.05),
+            0.05,
+            "charged the reserved worst case"
         );
     }
 
@@ -1515,10 +1532,14 @@ mod tests {
     fn an_unmetered_cloud_call_is_never_charged_zero() {
         use gateway::types::{config::Plane, cost::CostBasis};
         let resp = served(Plane::Cloud, CostBasis::Unmetered, None, 0);
-        assert!(
-            metered_cost(&resp) > 0.0,
-            "an unmetered cloud call charged $0"
+        assert_eq!(
+            metered_cost(&resp, 0.05),
+            0.05,
+            "charged the reserved worst case"
         );
+        // The engine's presumption stands when it is the larger figure.
+        let resp = served(Plane::Cloud, CostBasis::Unmetered, None, 80_000);
+        assert_eq!(metered_cost(&resp, 0.05), 0.08);
     }
 
     /// A priced call is charged exactly what it cost.
@@ -1526,7 +1547,7 @@ mod tests {
     fn a_priced_call_is_charged_its_cost() {
         use gateway::types::{config::Plane, cost::CostBasis};
         let resp = served(Plane::Cloud, CostBasis::Priced, Some(0.0123), 12_300);
-        assert_eq!(metered_cost(&resp), 0.0123);
+        assert_eq!(metered_cost(&resp, 0.05), 0.0123);
     }
 
     /// A call served on the local plane costs nothing, whatever the engine knew of its price.
@@ -1535,7 +1556,7 @@ mod tests {
         use gateway::types::{config::Plane, cost::CostBasis};
         for basis in [CostBasis::Priced, CostBasis::Unpriced, CostBasis::Unmetered] {
             let resp = served(Plane::Local, basis, Some(0.0), 0);
-            assert_eq!(metered_cost(&resp), 0.0, "{basis:?}");
+            assert_eq!(metered_cost(&resp, 0.05), 0.0, "{basis:?}");
         }
     }
 

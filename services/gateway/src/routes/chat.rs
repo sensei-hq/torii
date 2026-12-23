@@ -1985,14 +1985,25 @@ mod tests {
         (tenant, actor)
     }
 
-    /// Remove an org from [`onboarded_org`]; its audit rows are append-only, so the cascade runs
+    /// Remove an org from [`onboarded_org`]; its audit rows are append-only, so they are removed
     /// with triggers off (superuser test role).
     async fn drop_org(pool: &sqlx::PgPool, tenant: Uuid, actor: Uuid) {
         let mut tx = pool.begin().await.unwrap();
-        sqlx::query("set local session_replication_role = replica")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        // Only the append-only audit rows need triggers off; everything else is deleted with
+        // them on, so the foreign-key cascades still run.
+        for sql in [
+            "set local session_replication_role = replica",
+            "delete from audit.audit_events where tenant_id = $1",
+            "set local session_replication_role = origin",
+        ] {
+            let q = sqlx::query(sql);
+            let q = if sql.contains("$1") {
+                q.bind(tenant)
+            } else {
+                q
+            };
+            q.execute(&mut *tx).await.unwrap();
+        }
         sqlx::query("delete from core.profiles where id = $1")
             .bind(actor)
             .execute(&mut *tx)

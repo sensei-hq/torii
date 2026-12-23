@@ -302,6 +302,7 @@ async fn a_run_submitted_on_postgres_pauses_is_signalled_and_a_worker_completes_
             kind: NodeKind::AwaitSignal {
                 timeout: None,
                 key: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -544,6 +545,7 @@ async fn run_results_returns_a_completed_runs_outputs_incl_a_cas_ref_and_another
                 kind: NodeKind::AwaitSignal {
                     timeout: None,
                     key: None,
+                    approvers: None,
                 },
                 deps: vec![],
             },
@@ -553,6 +555,7 @@ async fn run_results_returns_a_completed_runs_outputs_incl_a_cas_ref_and_another
                     agent: orchestrator_core::AgentRef("reviewer".into()),
                     input: serde_json::json!("review clause 7"),
                     phase: None,
+                    approvers: None,
                 },
                 deps: vec![],
             },
@@ -933,6 +936,7 @@ async fn a_long_running_worker_serve_follows_a_config_push_without_restarting() 
             kind: NodeKind::AwaitSignal {
                 timeout: None,
                 key: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -1002,6 +1006,7 @@ fn signal_graph(dir: &std::path::Path) -> std::path::PathBuf {
             kind: NodeKind::AwaitSignal {
                 timeout: None,
                 key: None,
+                approvers: None,
             },
             deps: vec![],
         }],

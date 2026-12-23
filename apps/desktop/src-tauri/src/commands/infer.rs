@@ -82,6 +82,9 @@ pub async fn infer(
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            // gateway v0.17.0 (gh#203): no prompt caching, no provider thinking.
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         // MIG-3 (v0.4.6): AUTH/panel/consensus addressing — unused on the local plane.
@@ -98,6 +101,11 @@ pub async fn infer(
         // timeout (120s, `baseline_local_config`) bounds the call.
         correlation_id: None,
         timeout_ms: None,
+        // gateway v0.17.0: no ledger session/project, and a candidate without a
+        // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
+        session_id: None,
+        project_id: None,
+        credential_policy: Default::default(),
     };
 
     let start = std::time::Instant::now();
@@ -176,6 +184,9 @@ mod tests {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                // gateway v0.17.0 (gh#203): no prompt caching, no provider thinking.
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             // MIG-3 (v0.4.6): AUTH/panel/consensus addressing — unused on the local plane.
@@ -187,6 +198,11 @@ mod tests {
             credentials: Default::default(),
             correlation_id: None,
             timeout_ms: None,
+            // gateway v0.17.0: no ledger session/project, and a candidate without a
+            // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
+            session_id: None,
+            project_id: None,
+            credential_policy: Default::default(),
         };
 
         let res = gw.execute(&req).await.expect("infer ok");

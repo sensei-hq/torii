@@ -23,6 +23,7 @@ fn started() -> JournalEvent {
         version: "v1".into(),
         budget: None,
         money_budget: None,
+        issuer: None,
     }
 }
 
@@ -1389,6 +1390,7 @@ async fn an_over_cap_signal_is_refused_and_writes_no_row() {
             JournalEvent::SignalReceived {
                 node: orchestrator_core::NodeId("gate".into()),
                 payload: huge,
+                actor: None,
             },
         )
         .await

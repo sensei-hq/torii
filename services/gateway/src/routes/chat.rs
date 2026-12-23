@@ -157,6 +157,9 @@ fn build_inference_request(
             top_p: None,
             stop: Vec::new(),
             seed: None,
+            // gateway v0.17.0 (gh#203): no prompt caching, no provider thinking.
+            cacheable: false,
+            thinking: None,
         },
         budget: None,
         // MIG-2 (v0.4.6): AUTH context + panel/consensus addressing. None ⇒ no
@@ -175,6 +178,11 @@ fn build_inference_request(
         routing: None,
         correlation_id: None,
         timeout_ms: None,
+        // gateway v0.17.0: no ledger session/project, and a candidate without a
+        // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
+        session_id: None,
+        project_id: None,
+        credential_policy: Default::default(),
     };
     (ireq, redactions)
 }
@@ -397,7 +405,8 @@ pub(crate) fn build_trace(
         // the response, and this trace is what `GET /v1/requests/{id}/trace` serves — the
         // "why this model" answer. Defaulting to None here would compile and silently drop
         // it, leaving the trace looking complete while the explanation is gone.
-        routing: resp.routing.clone(),
+        // gateway v0.17.0 boxes the decision on the response; the trace keeps it unboxed.
+        routing: resp.routing.as_deref().cloned(),
         created_at: recorded_at,
         // gh#37: where the call was served — the successful attempt's recorded location.
         location: torii_core::metering::served_location(&resp.attempts),
@@ -545,6 +554,13 @@ pub async fn post_chat(
             fallback_sequence: resp.attempts.len() as u8,
             recorded_at: Utc::now(),
             run_id: None,
+            // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            credential_source: None,
+            caller_id: None,
+            cost_basis: None,
+            charged_usd_micros: None,
+            reservations: Vec::new(),
         };
 
         let store = PgGatewayStore {
@@ -773,6 +789,13 @@ pub async fn post_chat_stream(
                         fallback_sequence: resp.attempts.len() as u8,
                         recorded_at,
                         run_id: None,
+                        // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+                        // source, caller attribution, cost basis and hold settlement are not carried yet.
+                        credential_source: None,
+                        caller_id: None,
+                        cost_basis: None,
+                        charged_usd_micros: None,
+                        reservations: Vec::new(),
                     };
 
                     let store = PgGatewayStore {
@@ -1015,6 +1038,9 @@ impl ModelTurn for GatewayModelTurn<'_> {
                 top_p: None,
                 stop: Vec::new(),
                 seed: None,
+                // gateway v0.17.0 (gh#203): no prompt caching, no provider thinking.
+                cacheable: false,
+                thinking: None,
             },
             budget: None,
             auth: None,
@@ -1026,6 +1052,11 @@ impl ModelTurn for GatewayModelTurn<'_> {
             routing: None,
             correlation_id: None,
             timeout_ms: None,
+            // gateway v0.17.0: no ledger session/project, and a candidate without a
+            // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
+            session_id: None,
+            project_id: None,
+            credential_policy: Default::default(),
         };
         inject_tenant_credentials(self.state, Some(self.tenant), &mut ireq).await;
 
@@ -1093,6 +1124,13 @@ impl ModelTurn for GatewayModelTurn<'_> {
             fallback_sequence: resp.attempts.len() as u8,
             recorded_at: Utc::now(),
             run_id: None,
+            // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            credential_source: None,
+            caller_id: None,
+            cost_basis: None,
+            charged_usd_micros: None,
+            reservations: Vec::new(),
         };
         if store.insert_inference_call(&call).await.is_ok() {
             let stored_trace = build_trace(
@@ -1195,12 +1233,13 @@ mod tests {
                 error: error.map(|e| e.to_string()),
                 fallback_triggered,
                 location: None,
+                credential_source: None,
             }
         }
 
         let resp = InferenceResponse {
             decisions: None,
-            routing: Some(decision.clone()),
+            routing: Some(Box::new(decision.clone())),
             success: true,
             content: Some("hi".into()),
             embeddings: None,
@@ -1213,6 +1252,9 @@ mod tests {
             tool_calls: Vec::new(),
             estimated_cost: None,
             actual_cost: None,
+            attribution: None,
+            finish_reason: None,
+            reranked: None,
             attempts: vec![
                 attempt(
                     1,

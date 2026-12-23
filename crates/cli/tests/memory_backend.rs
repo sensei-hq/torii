@@ -49,6 +49,7 @@ fn fixtures(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, s
             kind: NodeKind::AwaitSignal {
                 timeout: None,
                 key: None,
+                approvers: None,
             },
             deps: vec![],
         }],
@@ -433,6 +434,7 @@ fn run_submit_with_a_money_cap_refuses_a_graph_whose_chain_has_an_unpriced_model
                 agent: orchestrator_core::AgentRef("researcher".into()),
                 input: serde_json::json!("go"),
                 phase: None,
+                approvers: None,
             },
             deps: vec![],
         }],

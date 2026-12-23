@@ -412,6 +412,7 @@ mod tests {
             cost: None,
             error: None,
             fallback_triggered: false,
+            credential_source: None,
             location: plane.map(|plane| ExecutionLocation {
                 plane,
                 region: None,

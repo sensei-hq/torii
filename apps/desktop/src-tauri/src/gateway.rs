@@ -151,6 +151,8 @@ fn baseline_local_config() -> GatewayConfig {
             enabled: true,
             timeout_ms: Some(120_000),
             headers: HashMap::new(),
+            // gateway v0.17.0: the router id is the adapter id (`embedded-llama`).
+            adapter: None,
         },
     );
 

@@ -1318,6 +1318,7 @@ mod trace_roundtrip {
             error: error.map(|e| e.to_string()),
             fallback_triggered,
             location: None,
+            credential_source: None,
         }
     }
 
@@ -1373,6 +1374,13 @@ mod trace_roundtrip {
             fallback_sequence: 2,
             recorded_at: Utc::now(),
             run_id: None,
+            // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            credential_source: None,
+            caller_id: None,
+            cost_basis: None,
+            charged_usd_micros: None,
+            reservations: Vec::new(),
         };
         store_a
             .insert_inference_call(&call)
@@ -1493,6 +1501,13 @@ mod requests_read {
             fallback_sequence: 1,
             recorded_at: Utc::now(),
             run_id,
+            // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            credential_source: None,
+            caller_id: None,
+            cost_basis: None,
+            charged_usd_micros: None,
+            reservations: Vec::new(),
         }
     }
 
@@ -1667,6 +1682,13 @@ mod run_detail_read {
             fallback_sequence: 1,
             recorded_at: Utc::now(),
             run_id,
+            // gateway v0.17.0: torii builds this ledger row itself, as before; credential
+            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            credential_source: None,
+            caller_id: None,
+            cost_basis: None,
+            charged_usd_micros: None,
+            reservations: Vec::new(),
         }
     }
 

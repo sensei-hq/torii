@@ -219,6 +219,7 @@ mod tests {
                 output_per_1k: p,
                 per_request: None,
                 cached_input_per_1k: None,
+                cache_write_per_1k: None,
             });
             m
         })
@@ -305,6 +306,7 @@ mod tests {
                 agent: AgentRef(agent.into()),
                 input: serde_json::json!("go"),
                 phase: phase.map(str::to_string),
+                approvers: None,
             },
         )
     }

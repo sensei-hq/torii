@@ -6,7 +6,7 @@
 // without $env / the network.
 import { SvelteSet } from 'svelte/reactivity'
 import type { BudgetNode } from './api'
-import { buildTree, childKind } from './org-tree'
+import { buildTree, childKind, upsertPayload } from './org-tree'
 
 let nodes = $state<BudgetNode[]>([])
 const expanded = new SvelteSet<string>()
@@ -26,23 +26,6 @@ let ops = {
 }
 
 const tree = $derived(buildTree(nodes))
-
-/** The full upsert payload for a node with a patch applied — the gateway replaces the whole row,
- *  so every field is sent (an omitted alert/floor would reset server-side). */
-function upsertPayload(n: BudgetNode, patch: Partial<BudgetNode>): Record<string, unknown> {
-	const m = { ...n, ...patch }
-	return {
-		id: m.id,
-		parent_id: m.parent_id,
-		kind: m.kind,
-		name: m.name,
-		cap_amount: m.cap_amount,
-		period: m.period,
-		enforcement: m.enforcement,
-		alert_threshold: m.alert_threshold,
-		free_floor_enabled: m.free_floor_enabled
-	}
-}
 
 async function patchNode(id: string, patch: Partial<BudgetNode>): Promise<void> {
 	const n = nodes.find((x) => x.id === id)

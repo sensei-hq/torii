@@ -3,7 +3,8 @@
 // figure is aggregated from the real request ledger (/v1/requests) by adapter (provider)
 // and model over `cost_usd` — no mock data. The commercial billing/plan/invoice sections
 // stay deferred (DECISIONS §10.1); this module only meters spend already incurred.
-import type { RequestRow } from './api'
+import type { BudgetNode, RequestRow } from './api'
+import { upsertPayload } from './org-tree'
 
 /** Spend rolled up for one provider (the ledger's `adapter`). */
 export interface ProviderCost {
@@ -103,4 +104,15 @@ export function costBreakdown(requests: RequestRow[]): CostBreakdown {
 		.sort((a, b) => b.cost - a.cost || b.calls - a.calls || a.model.localeCompare(b.model))
 
 	return { total, calls: requests.length, providers, models }
+}
+
+/**
+ * The upsert payload for a cap edit on the budget tree: the node exactly as read, with only the
+ * cap replaced. A blank draft means uncapped (null). Built by the same `upsertPayload` the
+ * Hierarchy & budgets screen uses, so the edit carries parent, period, enforcement, alert and
+ * floor through unchanged (the gateway replaces the whole row).
+ */
+export function capEditPayload(n: BudgetNode, draft: string): Record<string, unknown> {
+	const raw = draft.trim()
+	return upsertPayload(n, { cap_amount: raw === '' ? null : Number(raw) })
 }

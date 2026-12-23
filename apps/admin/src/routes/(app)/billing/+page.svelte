@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte'
 	import { AppShell, PageHeader, Card, CardHead, Meter, Chip, Async, Empty } from '@torii/ui'
 	import { api } from '$lib/api'
-	import { costBreakdown } from '$lib/billing'
+	import { capEditPayload, costBreakdown } from '$lib/billing'
 
 	let nodes = $state([])
 	let requests = $state([])
@@ -64,20 +64,12 @@
 		capDraft = n.cap_amount == null ? '' : String(n.cap_amount)
 		error = ''
 	}
-	/** @param {import('$lib/api').BudgetNode} n → save the node's cap via the upsert RPC */
+	/** @param {import('$lib/api').BudgetNode} n → save the node's cap via the upsert RPC (whole node) */
 	async function saveCap(n) {
 		busy = n.id
 		error = ''
 		try {
-			const raw = capDraft.trim()
-			await api.upsertBudgetNode({
-				id: n.id,
-				kind: n.kind,
-				name: n.name,
-				cap_amount: raw === '' ? null : Number(raw),
-				enforcement: n.enforcement,
-				period: n.period
-			})
+			await api.upsertBudgetNode(capEditPayload(n, capDraft))
 			editing = ''
 			await load()
 		} catch (e) {

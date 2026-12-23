@@ -385,6 +385,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/rbac/create-role", post(routes::rpc::rbac_create_role))
         .route("/orgs/create", post(routes::rpc::orgs_create))
         .route(
+            "/platform/allowances/get",
+            post(routes::rpc::platform_allowance_get),
+        )
+        .route(
+            "/platform/allowances/set",
+            post(routes::rpc::platform_allowance_set),
+        )
+        .route(
             "/orgs/transfer-ownership",
             post(routes::rpc::orgs_transfer_ownership),
         )

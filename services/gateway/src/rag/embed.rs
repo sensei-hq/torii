@@ -492,9 +492,45 @@ mod tests {
         }
     }
 
+    /// A provider whose tokenizer is as bad as one token per byte (digits split one per token,
+    /// rare Unicode on byte fallback) — the usage a SentencePiece model can report.
+    struct BytePerTokenRouter;
+
+    impl Model for BytePerTokenRouter {
+        fn id(&self) -> &str {
+            "fake-embed-router"
+        }
+    }
+
+    #[async_trait]
+    impl EmbedModel for BytePerTokenRouter {
+        async fn embed(
+            &self,
+            _cfg: &RouterConfig,
+            req: &EmbedRequest,
+        ) -> Result<EmbedResponse, GatewayError> {
+            let bytes: u32 = req.texts.iter().map(|t| t.len() as u32).sum();
+            Ok(EmbedResponse {
+                embeddings: req.texts.iter().map(|_| vec![0.5; EMBED_DIM]).collect(),
+                usage: Some(TokenUsage {
+                    input_tokens: bytes,
+                    output_tokens: 0,
+                    total_tokens: bytes,
+                    ..Default::default()
+                }),
+                degraded: false,
+            })
+        }
+    }
+
     /// An engine with one priced embedding model ($0.10 per 1k input tokens) on the fake router,
     /// in a one-model chain `embed-test`.
     async fn priced_embed_engine() -> Arc<gateway::Gateway> {
+        embed_engine_on(Arc::new(FakeEmbedRouter)).await
+    }
+
+    /// [`priced_embed_engine`], served by `router` instead of [`FakeEmbedRouter`].
+    async fn embed_engine_on(router: Arc<dyn EmbedModel>) -> Arc<gateway::Gateway> {
         let mut cfg = GatewayConfig::default();
         cfg.routers.insert(
             "fake-embed-router".into(),
@@ -548,7 +584,7 @@ mod tests {
             },
         );
         let reg = AdapterRegistry::new();
-        reg.register_embed(Arc::new(FakeEmbedRouter)).await;
+        reg.register_embed(router).await;
         Arc::new(gateway::Gateway::new(
             cfg,
             reg,
@@ -698,6 +734,45 @@ mod tests {
             .unwrap();
             assert_eq!(calls, 0, "nothing ran, nothing recorded");
         }
+    }
+
+    // A hard cap holds even when the provider's tokenizer reports one token per byte: the hold
+    // must cover the worst real count, because commit adds the actual charge unchecked. 3000
+    // digits held at a byte in three would hold $0.1001 and charge $0.30 on a cap of the
+    // smaller amount; the embedding must be refused instead, or fit under the cap.
+    #[tokio::test]
+    #[ignore = "requires a seeded torii database (DATABASE_URL)"]
+    async fn an_embedding_never_overspends_a_hard_cap_whatever_the_tokenizer() {
+        let pool = seeded_pool().await;
+        let text = "7".repeat(3000);
+        let len_over_3_hold = (3000.0 / 3.0 + 1.0) / 1000.0 * 0.1;
+        let (tenant, node) = tenant_with_budget(&pool, Some(len_over_3_hold)).await;
+        let node = node.unwrap();
+        let e = EngineEmbedder::new(
+            embed_engine_on(Arc::new(BytePerTokenRouter)).await,
+            pool.clone(),
+            no_keys(),
+            embed_test_chain(),
+        );
+        let caller = EmbedCaller {
+            tenant,
+            subject: Uuid::new_v4(),
+        };
+        let outcome = e.embed(&caller, &[text]).await;
+        let (spent, cap): (f64, f64) = sqlx::query_as(
+            "select spent_amount::float8, cap_amount::float8 from governance.nodes \
+              where tenant_id = $1 and id = $2",
+        )
+        .bind(tenant)
+        .bind(node)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            spent <= cap + 1e-9,
+            "spent {spent} over the hard cap {cap} (outcome {:?})",
+            outcome.map(|r| r.len())
+        );
     }
 
     #[tokio::test]

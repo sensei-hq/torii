@@ -2227,6 +2227,12 @@ mod tests {
         .unwrap()
     }
 
+    fn chat_chain_req() -> ChatRequest {
+        let mut req = req_with("hi");
+        req.chain = Some("chat".into());
+        req
+    }
+
     /// The quality judge is held to the platform allowance like any other tenant call: on a
     /// $0 allowance, a judge chain served on the operator's key never reaches the provider;
     /// within an allowance it is served.
@@ -2260,7 +2266,7 @@ mod tests {
         let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 1.0).await;
         let within = judge(state, tenant, actor).await;
         let calls_within = calls(&seen, CLOUD);
-        let (_spent, reserved) = allowance_use(&pool, tenant).await;
+        let (spent, reserved) = allowance_use(&pool, tenant).await;
         drop_org(&pool, tenant, actor).await;
 
         assert!(
@@ -2273,6 +2279,67 @@ mod tests {
         );
         assert!(within.is_ok());
         assert!(calls_within > 0, "within the allowance the judge is served");
+        assert!(spent > 0.0, "the judge's operator-key spend is charged");
         assert_eq!(reserved, 0.0, "the judge's holds are settled");
+    }
+
+    /// Spend served on the operator's key is charged to the platform allowance at its priced
+    /// cost.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn a_priced_call_on_an_operator_key_charges_its_cost_to_the_allowance() {
+        use crate::keys::tests::{engine_with_options, EngineOptions, CLOUD};
+        let pool = test_pool().await;
+        let options = EngineOptions {
+            per_request_usd: Some(0.002),
+            ..Default::default()
+        };
+        let (gw, policy, _seen) =
+            engine_with_options(&[CLOUD], &crate::keys::OperatorKeyAllowance::All, options).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 1.0).await;
+        let served = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state),
+            Json(chat_chain_req()),
+        )
+        .await;
+        let (spent, reserved) = allowance_use(&pool, tenant).await;
+        drop_org(&pool, tenant, actor).await;
+
+        assert!(
+            served.is_ok(),
+            "within the allowance the operator key serves the call"
+        );
+        assert!((spent - 0.002).abs() < 1e-9, "spent {spent}");
+        assert_eq!(reserved, 0.0);
+    }
+
+    /// A call served on the operator's key whose cost is unknown (an unpriced model, or no
+    /// usage reported) is charged the hold it reserved, never nothing.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn an_operator_served_call_of_unknown_cost_is_charged_its_hold() {
+        use crate::keys::tests::{engine, CLOUD};
+        let pool = test_pool().await;
+        let (gw, policy, _seen) = engine(&[CLOUD], &crate::keys::OperatorKeyAllowance::All).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 1.0).await;
+        let served = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state),
+            Json(chat_chain_req()),
+        )
+        .await;
+        let (spent, reserved) = allowance_use(&pool, tenant).await;
+        drop_org(&pool, tenant, actor).await;
+
+        assert!(
+            served.is_ok(),
+            "within the allowance the operator key serves the call"
+        );
+        assert!(
+            spent > 0.0,
+            "an unpriced operator-served call must not be free"
+        );
+        assert_eq!(reserved, 0.0);
     }
 }

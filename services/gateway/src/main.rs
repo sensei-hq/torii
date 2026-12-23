@@ -442,13 +442,9 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(format!("{}:{}", host, port)).await?;
     tracing::info!("torii-gateway listening on {}:{}", host, port);
-    shutdown::serve_until(
-        listener,
-        app,
-        std::future::pending::<()>(),
-        std::time::Duration::ZERO,
-    )
-    .await?;
+    // Stop gracefully: on SIGTERM/SIGINT, stop accepting and let in-flight calls commit or release
+    // their budget holds, for a bounded time.
+    shutdown::serve_until(listener, app, shutdown::signal(), shutdown::drain_timeout()).await?;
 
     Ok(())
 }

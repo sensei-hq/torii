@@ -5,6 +5,10 @@
 
 app = 'torii-gateway'
 primary_region = 'iad'
+# Stop with SIGTERM and allow the gateway's drain (TORII_SHUTDOWN_DRAIN_SECS, default 20s) to finish
+# so in-flight calls settle their budget holds before the machine is killed.
+kill_signal = 'SIGTERM'
+kill_timeout = '30s'
 
 [build]
   dockerfile = 'services/gateway/Dockerfile'

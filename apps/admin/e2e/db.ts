@@ -69,3 +69,13 @@ export function queryRow(sql: string): Record<string, string> {
 	const vals = row.split('\t')
 	return Object.fromEntries(cols.map((c, i) => [c, vals[i]]))
 }
+
+/**
+ * Run SQL that changes rows — for a spec that cleans up the user and org it created. Several
+ * statements run in one implicit transaction.
+ */
+export function runSql(sql: string): void {
+	execFileSync('psql', [DATABASE_URL, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-c', sql], {
+		stdio: 'inherit'
+	})
+}

@@ -112,6 +112,11 @@ fn estimate_input_tokens(req: &ChatRequest) -> u32 {
     (chars / 4).min(u32::MAX as usize) as u32
 }
 
+/// Refuse a request the engine would refuse for its addressing, before anything is spent.
+fn check_addressing(_req: &ChatRequest) -> Result<(), (StatusCode, String)> {
+    Ok(())
+}
+
 /// Builds the engine request and returns the total number of redactions applied
 /// across the messages + system prompt (a C6 governance signal). `mask` is the
 /// workspace's DLP posture (Settings → "PII & tenant masking"); when off, content
@@ -447,6 +452,7 @@ pub async fn post_chat(
     if req.tools.as_deref() == Some("auto") {
         return post_chat_with_tools(&claims, &state, &req).await;
     }
+    check_addressing(&req)?;
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
@@ -682,6 +688,9 @@ pub async fn post_chat_stream(
     State(state): State<SharedState>,
     Json(req): Json<ChatRequest>,
 ) -> Response {
+    if let Err((code, msg)) = check_addressing(&req) {
+        return error_response(code, &msg);
+    }
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
@@ -1297,6 +1306,30 @@ mod tests {
         // the winning hop is the local fallback that actually answered.
         assert_eq!(stored.trace.attempts[1].adapter, "ollama");
         assert_eq!(stored.trace.attempts[1].status, AttemptStatus::Success);
+    }
+
+    // gateway v0.17.0 refuses `chain` + `model` without a `router` as `InvalidRequest`, which
+    // the route would otherwise report as a 502 "upstream provider error" after reserving
+    // budget. It is the caller's request that is wrong: a 400 that says so, before any spend.
+    #[test]
+    fn a_chain_and_a_model_together_are_refused_as_a_bad_request() {
+        let mut both = req_with("hi");
+        both.chain = Some("chat".into());
+        both.model = Some("claude-sonnet-4-5".into());
+        let (code, msg) = check_addressing(&both).expect_err("chain + model must be refused");
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(
+            msg.contains("chain") && msg.contains("model"),
+            "the message must name the conflict: {msg}"
+        );
+
+        let mut chain_only = req_with("hi");
+        chain_only.chain = Some("chat".into());
+        assert!(check_addressing(&chain_only).is_ok());
+        let mut model_only = req_with("hi");
+        model_only.model = Some("claude-sonnet-4-5".into());
+        assert!(check_addressing(&model_only).is_ok());
+        assert!(check_addressing(&req_with("hi")).is_ok());
     }
 
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from

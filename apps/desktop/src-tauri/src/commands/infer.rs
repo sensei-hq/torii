@@ -61,19 +61,42 @@ pub async fn infer(
         })
         .collect();
 
-    let req = InferenceRequest {
+    // Default to the user's persisted choice (falls back to "gemma2:2b" when
+    // unset) — see `commands::models::{set_default_model, read_default}`.
+    let model = args
+        .model
+        .unwrap_or_else(crate::commands::models::read_default);
+    let req = local_chat_request(messages, model, args.system, args.max_tokens);
+
+    let start = std::time::Instant::now();
+    let response = state.execute(&req).await.map_err(|e| e.to_string())?;
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    Ok(InferResult {
+        content: response.content.unwrap_or_default(),
+        model: response.model,
+        plane: "local".into(),
+        cost_usd: 0.0,
+        duration_ms,
+    })
+}
+
+/// The engine request for one local chat turn on `model`.
+fn local_chat_request(
+    messages: Vec<Message>,
+    model: String,
+    system: Option<String>,
+    max_tokens: Option<u32>,
+) -> InferenceRequest {
+    InferenceRequest {
         capability: Capability::TextChat,
-        // Default to the user's persisted choice (falls back to "gemma2:2b" when
-        // unset) — see `commands::models::{set_default_model, read_default}`.
-        model: args
-            .model
-            .or_else(|| Some(crate::commands::models::read_default())),
+        model: Some(model),
         router: None,
         chain: Some("local-chat".into()),
         payload: Payload::Chat {
             messages,
-            system: args.system,
-            max_tokens: args.max_tokens.or(Some(1024)),
+            system,
+            max_tokens: max_tokens.or(Some(1024)),
             temperature: None,
             tools: Vec::new(),
             // gateway v0.15.0 (gh#97): no output constraint, tool forcing or sampling overrides.
@@ -106,19 +129,7 @@ pub async fn infer(
         session_id: None,
         project_id: None,
         credential_policy: Default::default(),
-    };
-
-    let start = std::time::Instant::now();
-    let response = state.execute(&req).await.map_err(|e| e.to_string())?;
-    let duration_ms = start.elapsed().as_millis() as u64;
-
-    Ok(InferResult {
-        content: response.content.unwrap_or_default(),
-        model: response.model,
-        plane: "local".into(),
-        cost_usd: 0.0,
-        duration_ms,
-    })
+    }
 }
 
 /// List all models configured in the embedded gateway.
@@ -156,54 +167,44 @@ pub async fn gateway_status(
 
 #[cfg(test)]
 mod tests {
-    use gateway::types::capability::Capability;
-    use gateway::types::request::{InferenceRequest, Message, MessageRole, Payload};
+    use gateway::adapters::AdapterRegistry;
+    use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+    use gateway::types::request::{Message, MessageRole};
+    use gateway::{Gateway, GatewayError};
+
+    fn hello() -> Vec<Message> {
+        vec![Message::text(
+            MessageRole::User,
+            "Reply with the single word: hello",
+        )]
+    }
+
+    /// gateway v0.17.0 refuses a request carrying `chain` and `model` and no `router`
+    /// (`InvalidRequest`, before selection). With no adapter registered the engine can only
+    /// fail, but it must fail for want of an adapter — never refuse the request's shape.
+    #[tokio::test]
+    async fn a_chat_turn_on_the_chosen_model_is_a_request_the_engine_accepts() {
+        let gw = Gateway::new(
+            crate::gateway::baseline_local_config(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        let req = super::local_chat_request(hello(), "gemma2:2b".into(), None, Some(8));
+        let err = gw
+            .execute(&req)
+            .await
+            .expect_err("no adapter is registered, so the turn cannot be served");
+        assert!(
+            !matches!(err, GatewayError::InvalidRequest { .. }),
+            "the engine refused the request itself: {err}"
+        );
+    }
 
     #[tokio::test]
     #[ignore] // loads gemma2:2b — slow; run explicitly: cargo test -p app -- --ignored infer_smoke
     async fn infer_smoke() {
         let gw = crate::gateway::build_gateway().await;
-
-        let req = InferenceRequest {
-            routing: None, // no per-request provider routing preferences
-            capability: Capability::TextChat,
-            model: Some("gemma2:2b".into()),
-            router: None,
-            chain: Some("local-chat".into()),
-            payload: Payload::Chat {
-                messages: vec![Message::text(
-                    MessageRole::User,
-                    "Reply with the single word: hello",
-                )],
-                system: None,
-                max_tokens: Some(64),
-                temperature: None,
-                tools: Vec::new(),
-                response_format: None,
-                tool_choice: None,
-                top_p: None,
-                stop: Vec::new(),
-                seed: None,
-                // gateway v0.17.0 (gh#203): no prompt caching, no provider thinking.
-                cacheable: false,
-                thinking: None,
-            },
-            budget: None,
-            // MIG-3 (v0.4.6): AUTH/panel/consensus addressing — unused on the local plane.
-            auth: None,
-            panel: None,
-            consensus: None,
-            // gateway v0.5.0 added these to `InferenceRequest`; mirror the non-test path.
-            allow_fallback: true,
-            credentials: Default::default(),
-            correlation_id: None,
-            timeout_ms: None,
-            // gateway v0.17.0: no ledger session/project, and a candidate without a
-            // `credentials` entry is served on the router's own key (the pre-v0.17 policy).
-            session_id: None,
-            project_id: None,
-            credential_policy: Default::default(),
-        };
+        let req = super::local_chat_request(hello(), "gemma2:2b".into(), None, Some(64));
 
         let res = gw.execute(&req).await.expect("infer ok");
         assert!(

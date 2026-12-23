@@ -135,7 +135,7 @@ pub(crate) fn ollama_models_dir() -> PathBuf {
 /// `if !self.routers.contains_key(&model.provider)`), and the chain's
 /// direct/tier-1 dispatch looks the adapter up by the [`ChainEntry::router`]
 /// id. Both must equal the adapter id `"embedded-llama"`.
-fn baseline_local_config() -> GatewayConfig {
+pub(crate) fn baseline_local_config() -> GatewayConfig {
     use std::collections::HashMap;
 
     let mut routers: HashMap<String, RouterConfig> = HashMap::new();

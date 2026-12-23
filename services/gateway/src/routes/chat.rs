@@ -1994,4 +1994,65 @@ mod tests {
         assert_eq!(calls(&seen, CLOUD), 1);
         assert_eq!(reserved, 0.0, "the call's hold must be settled");
     }
+
+    /// A call refused for want of a provider is recorded in the tenant's audit log with the
+    /// reason: `platform_allowance_exhausted` where the operator's key is allowed but the
+    /// allowance is spent, `provider_not_connected` where operator keys serve no tenant.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn a_call_refused_for_want_of_a_provider_is_audited_with_its_reason() {
+        use crate::keys::tests::{engine, CLOUD};
+        use crate::keys::OperatorKeyAllowance;
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect DATABASE_URL");
+
+        for (allowance, code) in [
+            (OperatorKeyAllowance::All, "platform_allowance_exhausted"),
+            (OperatorKeyAllowance::None, "provider_not_connected"),
+        ] {
+            let (gw, policy, _seen) = engine(&[CLOUD], &allowance).await;
+            let state = crate::state::test_state(
+                pool.clone(),
+                std::sync::Arc::new(gw),
+                policy,
+                crate::state::TenantKeyCache::new(None),
+                false,
+            );
+            let (tenant, actor) = onboarded_org(&state).await;
+            sqlx::query("update governance.nodes set cap_amount = 10 where tenant_id = $1")
+                .bind(tenant)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut req = req_with("hi");
+            req.chain = Some("chat".into());
+            let refused = post_chat(
+                Extension(owner_claims(tenant, actor)),
+                State(state.clone()),
+                Json(req),
+            )
+            .await;
+            let audited: Vec<(Option<Uuid>, Option<String>)> = sqlx::query_as(
+                "select actor_id, data->>'code' from audit.audit_events \
+                  where tenant_id = $1 and action = 'inference.refused'",
+            )
+            .bind(tenant)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            drop_org(&pool, tenant, actor).await;
+
+            let (status, body) = refused.expect_err("the call must be refused");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains(code), "{body}");
+            assert_eq!(
+                audited,
+                vec![(Some(actor), Some(code.to_string()))],
+                "{allowance}: the refusal must be audited with its reason"
+            );
+        }
+    }
 }

@@ -32,8 +32,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use gateway::types::config::GatewayConfig;
+use gateway::types::credential::CredentialSource;
 use gateway::types::error::{GatewayError, HumanAction};
 use gateway::types::request::{InferenceRequest, InferenceResponse, RoutingPreferences};
+use gateway::types::trace::{Attempt, AttemptStatus};
 use gateway::{Gateway, SkipReason};
 
 /// Operator setting: the routers whose operator (env) provider key may serve a tenant that has
@@ -247,11 +249,41 @@ pub fn is_provider_not_connected(err: &GatewayError) -> bool {
 
 /// Run a tenant's call on the engine. Every tenant call path (`/v1/chat`, its stream and tool
 /// turns, `/v1/ask`) executes through here, after [`TenantRouterPolicy::restrict`].
+///
+/// The engine keeps one lockout per endpoint, whoever's credential the attempt presented. A
+/// provider limit reported on a tenant's own credential (a 401, exhausted credits, a rate
+/// limit on that key) belongs to that credential, so once the call returns, the lockout its
+/// failed attempts left is cleared and the endpoint stays available to every other tenant.
+/// The tenant's own call has already moved past it within the walk.
 pub async fn execute_for_tenant(
     gateway: &Gateway,
     req: &InferenceRequest,
 ) -> Result<InferenceResponse, GatewayError> {
-    gateway.execute(req).await
+    let result = gateway.execute(req).await;
+    let attempts = match &result {
+        Ok(resp) => resp.attempts.as_slice(),
+        Err(err) => attempts_of(err),
+    };
+    for attempt in attempts.iter().filter(|a| {
+        a.status == AttemptStatus::Failed && a.credential_source == Some(CredentialSource::Caller)
+    }) {
+        // The engine's endpoint key: `router:model`.
+        gateway.clear_lockout(&format!("{}:{}", attempt.adapter, attempt.model));
+    }
+    result
+}
+
+/// The attempts a failed call made, when the error carries them.
+fn attempts_of(err: &GatewayError) -> &[Attempt] {
+    match err {
+        GatewayError::AllAttemptsFailed {
+            attempts_detail, ..
+        }
+        | GatewayError::AllGated {
+            attempts_detail, ..
+        } => attempts_detail,
+        _ => &[],
+    }
 }
 
 #[cfg(test)]

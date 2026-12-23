@@ -414,9 +414,13 @@ async fn overlay_tenant_credentials(
         return CredentialLookup::Disabled;
     }
     let mut lookup = CredentialLookup::Resolved;
+    let mut none_stored = true;
     // api_key credentials (raw values → the engine's x-api-key path).
     match state.tenant_keys.get(tenant).await {
-        Ok(creds) if !creds.is_empty() => ireq.credentials = (*creds).clone(),
+        Ok(creds) if !creds.is_empty() => {
+            ireq.credentials = (*creds).clone();
+            none_stored = false;
+        }
         Ok(_) => {}
         Err(e) => {
             tracing::warn!("F3: tenant key resolve failed, no tenant credentials: {e}");
@@ -428,6 +432,7 @@ async fn overlay_tenant_credentials(
     // api_key and an oauth credential gets the oauth one (the adapter honours the marker).
     match state.tenant_keys.get_oauth(tenant).await {
         Ok(oauth) => {
+            none_stored &= oauth.is_empty();
             for (router, token) in oauth.iter() {
                 ireq.credentials.insert(
                     router.clone(),
@@ -439,6 +444,12 @@ async fn overlay_tenant_credentials(
             tracing::warn!("F3: tenant oauth resolve failed, no oauth credentials: {e}");
             lookup = CredentialLookup::StoreError;
         }
+    }
+    // The cache is per instance and is invalidated only where a credential is written. Don't
+    // keep "none stored": the tenant's first provider, connected through another instance, is
+    // then used here on the next call.
+    if none_stored && lookup == CredentialLookup::Resolved {
+        state.tenant_keys.invalidate(tenant).await;
     }
     lookup
 }

@@ -1587,8 +1587,8 @@ async fn insert_tenant_dedup_slug(
 
 /// `POST /rpc/orgs/create` — self-service org creation for a TENANT-LESS caller (no capability
 /// gate). One transaction: create the tenant, make the caller its `owner`, seed the fail-closed
-/// budget org-root with the operator's finite default cap (`state.new_org`, DECISIONS §12 (c)),
-/// bump claims_version. Rejects a caller who already has a tenant.
+/// budget org-root with the operator's finite default cap and the org's platform allowance
+/// (`state.new_org`, DECISIONS §12 (c)), bump claims_version. Rejects a caller who already has a tenant.
 pub async fn orgs_create(
     Extension(claims): Extension<Claims>,
     State(state): State<SharedState>,
@@ -1693,6 +1693,17 @@ pub async fn orgs_create(
         .bind(tenant)
         .bind(org_unit)
         .bind(state.new_org.root_cap_usd)
+        .bind(actor.to_string())
+        .execute(&mut *tx)
+        .await?;
+        // §12 (c): the org's platform allowance — what it may spend on the operator's provider
+        // keys — starts at the operator's trial amount ($0 by default).
+        sqlx::query(
+            "insert into governance.platform_allowances (tenant_id, amount, modified_by) \
+             values ($1, $2::numeric, $3)",
+        )
+        .bind(tenant)
+        .bind(state.new_org.platform_allowance_usd)
         .bind(actor.to_string())
         .execute(&mut *tx)
         .await?;

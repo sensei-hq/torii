@@ -39,3 +39,33 @@ export function applyFixture(file: string): void {
 		{ stdio: 'inherit' }
 	)
 }
+
+/**
+ * Run one read-only query and return its single row as a column → text map (psql's unaligned
+ * output; NULL reads as ''). For specs that assert what a screen wrote, straight from the table.
+ */
+export function queryRow(sql: string): Record<string, string> {
+	const out = execFileSync(
+		'psql',
+		[
+			DATABASE_URL,
+			'-X',
+			'-q',
+			'-A',
+			'-F',
+			'\t',
+			'-P',
+			'footer=off',
+			'-v',
+			'ON_ERROR_STOP=1',
+			'-c',
+			sql
+		],
+		{ encoding: 'utf8' }
+	)
+	const [header, row] = out.trimEnd().split('\n')
+	if (row === undefined) throw new Error(`queryRow: no row for: ${sql}`)
+	const cols = header.split('\t')
+	const vals = row.split('\t')
+	return Object.fromEntries(cols.map((c, i) => [c, vals[i]]))
+}

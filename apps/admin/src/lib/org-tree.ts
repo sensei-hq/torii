@@ -76,3 +76,21 @@ export function isOverAllocated(node: TreeNode): boolean {
 export function countDescendants(node: TreeNode): number {
 	return node.children.reduce((s, c) => s + 1 + countDescendants(c), 0)
 }
+
+/** The full upsert payload for a node with a patch applied — the gateway replaces the whole row,
+ *  so every field is sent (an omitted parent/alert/floor would reset server-side). The one
+ *  payload builder for every budget-node edit (Hierarchy & budgets and Budgets & billing). */
+export function upsertPayload(n: BudgetNode, patch: Partial<BudgetNode>): Record<string, unknown> {
+	const m = { ...n, ...patch }
+	return {
+		id: m.id,
+		parent_id: m.parent_id,
+		kind: m.kind,
+		name: m.name,
+		cap_amount: m.cap_amount,
+		period: m.period,
+		enforcement: m.enforcement,
+		alert_threshold: m.alert_threshold,
+		free_floor_enabled: m.free_floor_enabled
+	}
+}

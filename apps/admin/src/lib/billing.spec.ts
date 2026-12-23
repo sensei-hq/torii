@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
-import { costBreakdown } from './billing'
-import type { RequestRow } from './api'
+import { capEditPayload, costBreakdown } from './billing'
+import type { BudgetNode, RequestRow } from './api'
 
 // ── fixture ──────────────────────────────────────────────────────────────────
 const row = (over: Partial<RequestRow> = {}): RequestRow => ({
@@ -115,5 +115,52 @@ describe('costBreakdown', () => {
 		expect(b.providers[0].provider).toBe('unknown')
 		expect(b.models[0].model).toBe('unknown')
 		expect(b.total).toBeCloseTo(1)
+	})
+})
+
+// ── cap edit payload ─────────────────────────────────────────────────────────
+// The upsert RPC replaces the whole node, so a cap edit on /billing must carry every other field
+// of the node unchanged — the same payload the Hierarchy & budgets screen sends.
+describe('capEditPayload', () => {
+	const team: BudgetNode = {
+		id: 'team-1',
+		parent_id: 'dept-1',
+		kind: 'team',
+		name: 'Platform',
+		cap_amount: 100,
+		spent_amount: 12,
+		reserved_amount: 1,
+		enforcement: 'soft',
+		period: 'weekly',
+		alert_threshold: 0.8,
+		free_floor_enabled: false
+	}
+
+	test('changes only the cap and keeps parent, period, enforcement, alert and floor', () => {
+		expect(capEditPayload(team, '150')).toEqual({
+			id: 'team-1',
+			parent_id: 'dept-1',
+			kind: 'team',
+			name: 'Platform',
+			cap_amount: 150,
+			period: 'weekly',
+			enforcement: 'soft',
+			alert_threshold: 0.8,
+			free_floor_enabled: false
+		})
+	})
+
+	test('a blank draft clears the cap (uncapped) without touching the rest of the node', () => {
+		const p = capEditPayload(team, '   ')
+		expect(p.cap_amount).toBeNull()
+		expect(p.parent_id).toBe('dept-1')
+		expect(p.alert_threshold).toBe(0.8)
+		expect(p.free_floor_enabled).toBe(false)
+	})
+
+	test('never sends the read-only spend counters', () => {
+		const p = capEditPayload(team, '150')
+		expect(p).not.toHaveProperty('spent_amount')
+		expect(p).not.toHaveProperty('reserved_amount')
 	})
 })

@@ -19,6 +19,15 @@ async function reopenOrg(page: Page): Promise<void> {
 	await expect(page.locator('main h1')).toHaveText(/hierarchy & budgets/i, { timeout: 15_000 })
 }
 
+/** How many rendered nodes are named `name`. Counting the spec's OWN nodes (not the whole tree)
+ *  keeps it independent of other specs that seed nodes into the same tenant tree in parallel. */
+function countNamed(page: Page, name: string): Promise<number> {
+	return nodeNames(page).evaluateAll(
+		(els, want) => els.filter((el) => (el as HTMLInputElement).value === want).length,
+		name
+	)
+}
+
 /** The tree row (name-input → its `min-w` wrapper → the row) whose node is named `name`. */
 async function rowByName(page: Page, name: string): Promise<Locator> {
 	const inputs = nodeNames(page)
@@ -41,25 +50,26 @@ test.describe('editable budget tree', () => {
 
 		const names = nodeNames(page)
 		await expect(names.first()).toBeVisible({ timeout: 10_000 }) // org root row
-		const before = await names.count()
+		const before = await countNamed(page, 'New dept')
 
 		// CREATE — add a department under the org root (real /rpc/budgets/upsert-node, no id → insert)
 		await page.getByRole('button', { name: /add department/i }).click()
-		await expect(names).toHaveCount(before + 1)
-		expect(await (await rowByName(page, 'New dept')).count()).toBe(1)
+		await expect.poll(() => countNamed(page, 'New dept')).toBe(before + 1)
 
 		// PERSIST — re-read /v1/budgets; the node must still be there.
 		await reopenOrg(page)
-		await expect(names).toHaveCount(before + 1)
+		await expect(names.first()).toBeVisible({ timeout: 10_000 })
+		await expect.poll(() => countNamed(page, 'New dept')).toBe(before + 1)
 
 		// DELETE — remove exactly the node we created (real /rpc/budgets/delete-node), self-clean.
 		const row = await rowByName(page, 'New dept')
 		page.once('dialog', (d) => d.accept())
 		await row.getByRole('button', { name: 'Remove this node' }).click()
-		await expect(names).toHaveCount(before)
+		await expect.poll(() => countNamed(page, 'New dept')).toBe(before)
 
 		// PERSIST the delete too.
 		await reopenOrg(page)
-		await expect(names).toHaveCount(before)
+		await expect(names.first()).toBeVisible({ timeout: 10_000 })
+		await expect.poll(() => countNamed(page, 'New dept')).toBe(before)
 	})
 })

@@ -389,6 +389,7 @@ pub(crate) async fn inject_tenant_credentials(
         }
         Err(e) => tracing::warn!("F3: tenant oauth resolve failed, using platform keys: {e}"),
     }
+    state.router_policy.restrict(ireq);
 }
 
 /// Snapshot the engine's routing decision as an `ExecutionTrace` for the ledger, linked to
@@ -447,6 +448,15 @@ fn error_response(code: StatusCode, msg: &str) -> Response {
                 .body(Body::empty())
                 .unwrap()
         })
+}
+
+// Inert placeholder so the refusal test compiles; the next commit implements it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn engine_error(_e: &gateway::types::error::GatewayError) -> (StatusCode, String) {
+    (
+        StatusCode::BAD_GATEWAY,
+        "upstream provider error".to_string(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1347,6 +1357,11 @@ mod tests {
     /// and any fail-closed DB step (model enablement, the budget reserve) answers 500. A 400 from
     /// a handler on this state therefore proves the addressing check ran before all of them.
     fn unreachable_db_state() -> SharedState {
+        unreachable_db_state_with(crate::keys::TenantRouterPolicy::default())
+    }
+
+    /// [`unreachable_db_state`] with the given operator-key policy.
+    fn unreachable_db_state_with(router_policy: crate::keys::TenantRouterPolicy) -> SharedState {
         use gateway::adapters::AdapterRegistry;
         use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
         use std::sync::Arc;
@@ -1384,6 +1399,7 @@ mod tests {
             gateway,
             jwks: tokio::sync::RwLock::new(jsonwebtoken::jwk::JwkSet { keys: Vec::new() }),
             tenant_keys: crate::state::TenantKeyCache::new(None),
+            router_policy,
             object_store,
             ingestor,
             retriever,
@@ -1441,6 +1457,76 @@ mod tests {
         let body = String::from_utf8_lossy(&body);
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("either `chain` or `model`"), "{body}");
+    }
+
+    /// A policy over one key-requiring router (`anthropic`) and one keyless one (`ollama`),
+    /// with no operator-key allowance.
+    fn anthropic_requires_a_credential() -> crate::keys::TenantRouterPolicy {
+        let mut config = gateway::types::config::GatewayConfig::default();
+        for (name, env) in [("anthropic", Some("ANTHROPIC_API_KEY")), ("ollama", None)] {
+            config.routers.insert(
+                name.into(),
+                gateway::types::config::RouterConfig {
+                    adapter: None,
+                    url: "http://localhost".into(),
+                    api_key_env: env.map(str::to_string),
+                    api_key: None,
+                    bearer_token: None,
+                    enabled: true,
+                    timeout_ms: None,
+                    headers: Default::default(),
+                },
+            );
+        }
+        crate::keys::apply_operator_allowance(&mut config, &crate::keys::OperatorKeyAllowance::None)
+    }
+
+    // Every tenant call path resolves credentials through `inject_tenant_credentials`; a tenant
+    // with no credential of its own leaves it routed away from every key-requiring router.
+    #[tokio::test]
+    async fn a_tenant_without_credentials_is_routed_only_to_routers_it_can_use() {
+        let state = unreachable_db_state_with(anthropic_requires_a_credential());
+        let (mut ireq, _) = build_inference_request(&req_with("hi"), true, true);
+
+        inject_tenant_credentials(&state, Some(Uuid::new_v4()), &mut ireq).await;
+
+        let ignored = ireq
+            .routing
+            .and_then(|r| r.ignore)
+            .map(|set| set.routers)
+            .unwrap_or_default();
+        assert_eq!(ignored, vec!["anthropic".to_string()]);
+    }
+
+    // A credential shortfall is the caller's to fix: a typed 4xx that names the remedy, not a
+    // 502 that reads as a provider outage.
+    #[test]
+    fn a_credential_shortfall_is_a_typed_connect_a_provider_refusal() {
+        let shortfall = gateway::types::error::GatewayError::AllGated {
+            resume_after: None,
+            skipped: vec![],
+            human_action: Some(gateway::types::error::HumanAction::ProvideCredential),
+            attempts_detail: vec![],
+            attribution: None,
+        };
+        let (code, body) = engine_error(&shortfall);
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+        assert_eq!(body["code"], "provider_not_connected");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Connections"),
+            "{body}"
+        );
+
+        let outage = gateway::types::error::GatewayError::Timeout {
+            adapter: "anthropic".into(),
+            model: "claude-sonnet-4-5".into(),
+            duration_ms: 1,
+        };
+        assert_eq!(engine_error(&outage).0, StatusCode::BAD_GATEWAY);
     }
 
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from

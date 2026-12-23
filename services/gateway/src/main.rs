@@ -227,6 +227,7 @@ async fn main() -> anyhow::Result<()> {
         gateway,
         jwks: RwLock::new(jwks),
         tenant_keys,
+        router_policy: keys::TenantRouterPolicy::default(),
         object_store,
         ingestor,
         retriever,

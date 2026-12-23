@@ -2343,4 +2343,58 @@ mod tests {
         );
         assert_eq!(reserved, 0.0);
     }
+
+    /// A call abandoned after its allowance hold was taken (the client went away) still
+    /// settles the hold: nothing stays reserved, and the possibly-served call is charged.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn an_abandoned_call_settles_its_allowance_hold() {
+        use crate::keys::tests::{calls, engine_with_options, EngineOptions, CLOUD};
+        let pool = test_pool().await;
+        let options = EngineOptions {
+            delay: Some(std::time::Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let (gw, policy, seen) =
+            engine_with_options(&[CLOUD], &crate::keys::OperatorKeyAllowance::All, options).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 1.0).await;
+
+        let abandoned = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            post_chat(
+                Extension(owner_claims(tenant, actor)),
+                State(state),
+                Json(chat_chain_req()),
+            ),
+        )
+        .await;
+        let reached_provider = calls(&seen, CLOUD);
+        let mut used = allowance_use(&pool, tenant).await;
+        for _ in 0..40 {
+            if used.1 == 0.0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            used = allowance_use(&pool, tenant).await;
+        }
+        drop_org(&pool, tenant, actor).await;
+
+        assert!(
+            abandoned.is_err(),
+            "the call must have been abandoned mid-flight"
+        );
+        assert_eq!(
+            reached_provider, 1,
+            "the hold was taken and the provider reached"
+        );
+        let (spent, reserved) = used;
+        assert_eq!(
+            reserved, 0.0,
+            "an abandoned call must not leave its hold reserved"
+        );
+        assert!(
+            spent > 0.0,
+            "an abandoned call is charged what it may have spent"
+        );
+    }
 }

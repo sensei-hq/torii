@@ -3567,4 +3567,60 @@ mod tests {
         assert_eq!(get, StatusCode::FORBIDDEN);
         assert_eq!(amount, 0.0);
     }
+
+    /// The operator can release a tenant's in-flight allowance holds, so a hold left by a
+    /// call that never settled does not keep the allowance short. The release is audited.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn the_operator_releases_a_tenant_stuck_allowance_holds() {
+        use axum::extract::{Json, State};
+        use axum::http::StatusCode;
+        use axum::Extension;
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let owner = Uuid::new_v4();
+        let tenant = create_org(&state, owner).await;
+        let op = operator(&pool).await;
+        sqlx::query(
+            "update governance.platform_allowances \
+                set amount = 5, spent_amount = 1, reserved_amount = 2 where tenant_id = $1",
+        )
+        .bind(tenant)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let body: super::SetAllowance = serde_json::from_value(serde_json::json!({
+            "tenant_id": tenant,
+            "amount": 5.0,
+            "release_holds": true,
+        }))
+        .unwrap();
+        let set = call(
+            super::platform_allowance_set(Extension(op.clone()), State(state.clone()), Json(body))
+                .await,
+        )
+        .await;
+        let audited: Vec<serde_json::Value> = sqlx::query_scalar(
+            "select data from audit.audit_events \
+              where tenant_id = $1 and action = 'platform.allowance.set'",
+        )
+        .bind(tenant)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        drop_org(&pool, tenant, owner).await;
+        sqlx::query("delete from core.profiles where id = $1")
+            .bind(Uuid::parse_str(&op.sub).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(set.0, StatusCode::OK, "{}", set.1);
+        assert_eq!(set.1["reserved"], 0.0, "{}", set.1);
+        assert_eq!(set.1["spent"], 1.0, "spend already recorded is kept");
+        assert_eq!(set.1["remaining"], 4.0);
+        assert_eq!(audited.len(), 1, "{audited:?}");
+        assert_eq!(audited[0]["released"], 2.0, "{audited:?}");
+    }
 }

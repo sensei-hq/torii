@@ -3059,4 +3059,110 @@ mod tests {
             .await
             .unwrap();
     }
+
+    /// A state over the test database with an empty engine (no router can serve).
+    fn db_state(pool: PgPool) -> crate::state::SharedState {
+        use gateway::adapters::AdapterRegistry;
+        use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+        let gateway = std::sync::Arc::new(gateway::Gateway::new(
+            Default::default(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        ));
+        crate::state::test_state(
+            pool,
+            gateway,
+            crate::keys::TenantRouterPolicy::default(),
+            crate::state::TenantKeyCache::new(None),
+            false,
+        )
+    }
+
+    /// Claims for a tenant-less caller `sub` — someone who has signed up but not onboarded.
+    fn new_user_claims(sub: Uuid) -> crate::auth::Claims {
+        crate::auth::Claims {
+            sub: sub.to_string(),
+            tenant_id: None,
+            role_ids: Vec::new(),
+            claims_version: 0,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        }
+    }
+
+    /// Onboard `actor` through the real `/rpc/orgs/create` handler; returns the new tenant.
+    async fn create_org(state: &crate::state::SharedState, actor: Uuid) -> Uuid {
+        use axum::extract::{Json, State};
+        use axum::Extension;
+        sqlx::query("insert into core.profiles (id) values ($1)")
+            .bind(actor)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let res = super::orgs_create(
+            Extension(new_user_claims(actor)),
+            State(state.clone()),
+            Json(super::CreateOrg {
+                name: format!("Allowance Org {actor}"),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        sqlx::query_scalar("select tenant_id from core.memberships where profile_id = $1")
+            .bind(actor)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Remove an org created by [`create_org`] and its owner. The org's audit rows are
+    /// append-only, so the cascade runs with triggers off (superuser test role).
+    async fn drop_org(pool: &PgPool, tenant: Uuid, actor: Uuid) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("delete from core.profiles where id=$1")
+            .bind(actor)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("delete from core.tenants where id=$1")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// A self-serve org starts on a finite hard cap at its root, never an uncapped one. With no
+    /// operator setting the cap is $0.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn a_new_org_starts_with_a_finite_root_budget() {
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let actor = Uuid::new_v4();
+        let tenant = create_org(&state, actor).await;
+
+        let (cap, enforcement): (Option<f64>, String) = sqlx::query_as(
+            "select n.cap_amount::float8, n.enforcement::text from governance.nodes n \
+               join core.org_units ou on ou.tenant_id = n.tenant_id and ou.id = n.org_unit_id \
+              where n.tenant_id = $1 and ou.parent_id is null",
+        )
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        drop_org(&pool, tenant, actor).await;
+
+        assert_eq!(enforcement, "hard");
+        assert_eq!(
+            cap,
+            Some(0.0),
+            "the root cap must be finite ($0 by default)"
+        );
+    }
 }

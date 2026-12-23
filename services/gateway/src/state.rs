@@ -115,6 +115,48 @@ async fn resolve_kek(pool: &PgPool, env: &str) -> Option<GatewayKek> {
     }
 }
 
+/// A state over `pool` and `gateway` with the given credential setup — the one way tests build
+/// an [`AppState`]. Ingestion and retrieval point at nothing reachable.
+#[cfg(test)]
+pub(crate) fn test_state(
+    pool: PgPool,
+    gateway: Arc<Gateway>,
+    router_policy: crate::keys::TenantRouterPolicy,
+    tenant_keys: TenantKeyCache,
+    byok_enabled: bool,
+) -> SharedState {
+    let embedder: Arc<dyn crate::rag::embed::Embedder> = Arc::new(
+        crate::rag::embed::EngineEmbedder::new(gateway.clone(), "embedding".into()),
+    );
+    let object_store: Arc<dyn crate::rag::storage::ObjectStore> = Arc::new(
+        crate::rag::storage::SupabaseStorage::new("http://127.0.0.1:1", "", "documents"),
+    );
+    let ingestor = Arc::new(crate::rag::ingest::Ingestor {
+        pool: pool.clone(),
+        store: crate::rag::store::DocStore::new(pool.clone()),
+        storage: object_store.clone(),
+        parser: Arc::new(crate::rag::parse::DefaultParser),
+        chunker: Arc::new(crate::rag::chunk::StructuralChunker),
+        embedder: embedder.clone(),
+        redactor: crate::redact::Redactor,
+        embed_model: "mxbai-embed-large".into(),
+    });
+    let retriever: Arc<dyn crate::rag::retrieve::RetrievalEngine> = Arc::new(
+        crate::rag::retrieve::HybridRetriever::new(pool.clone(), embedder),
+    );
+    Arc::new(AppState {
+        pool,
+        gateway,
+        jwks: RwLock::new(JwkSet { keys: Vec::new() }),
+        tenant_keys,
+        byok_enabled,
+        router_policy,
+        object_store,
+        ingestor,
+        retriever,
+    })
+}
+
 #[cfg(test)]
 mod integration {
     //! Hits local Supabase (55322). Ignored by default — run with:

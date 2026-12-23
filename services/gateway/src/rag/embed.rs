@@ -13,6 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use gateway::types::{
     capability::Capability,
+    config::{FallbackChainConfig, GatewayConfig},
     request::{InferenceRequest, Payload},
 };
 #[cfg(test)]
@@ -25,6 +26,33 @@ use super::{RagError, EMBED_DIM};
 #[async_trait]
 pub trait Embedder: Send + Sync {
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, RagError>;
+}
+
+/// The embedding chain the gateway serves RAG with, once checked against the catalog at boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedChain {
+    /// The chain name (`TORII_EMBED_CHAIN`).
+    pub name: String,
+    /// The one model every step of the chain runs — recorded on each ingested document.
+    pub model: String,
+}
+
+/// Check a configured embedding chain. Not yet implemented: refuses every chain.
+pub fn check_embed_chain(
+    _name: &str,
+    _chain: Option<&FallbackChainConfig>,
+    _declared_dims: &HashMap<String, i64>,
+) -> Result<EmbedChain, String> {
+    Err(String::new())
+}
+
+/// Resolve and check the named embedding chain against the loaded config and the catalog.
+pub async fn resolve_embed_chain(
+    _pool: &sqlx::PgPool,
+    config: &GatewayConfig,
+    name: &str,
+) -> Result<EmbedChain, String> {
+    check_embed_chain(name, config.chains.get(name), &HashMap::new())
 }
 
 /// Validate a single embedding row's dimensionality (fail-closed).
@@ -208,6 +236,171 @@ mod tests {
             dot2.abs() < 0.2,
             "distinct text → near-orthogonal, got {dot2}"
         );
+    }
+
+    fn chain(id: &str, cap: Capability, members: &[(&str, &str)]) -> FallbackChainConfig {
+        use gateway::types::config::{ChainEntry, Plane};
+        FallbackChainConfig {
+            id: id.into(),
+            capability: cap,
+            models: members
+                .iter()
+                .enumerate()
+                .map(|(i, (router, model))| ChainEntry {
+                    model: (*model).into(),
+                    router: Some((*router).into()),
+                    api_model_id: None,
+                    priority: i as u8 + 1,
+                    plane: Plane::Cloud,
+                })
+                .collect(),
+            fallback_triggers: Vec::new(),
+        }
+    }
+
+    fn dims(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
+        pairs.iter().map(|(m, d)| ((*m).to_string(), *d)).collect()
+    }
+
+    // The ready case: one model, declared by the catalog to emit exactly EMBED_DIM.
+    #[test]
+    fn an_embed_chain_whose_model_emits_1024_dims_is_ready() {
+        let c = chain(
+            "embedding-hosted",
+            Capability::TextEmbed,
+            &[("openrouter", "mistral-embed")],
+        );
+        let ready = check_embed_chain(
+            "embedding-hosted",
+            Some(&c),
+            &dims(&[("mistral-embed", 1024)]),
+        )
+        .expect("a 1024-dim single-model chain is ready");
+        assert_eq!(ready.name, "embedding-hosted");
+        assert_eq!(ready.model, "mistral-embed");
+    }
+
+    // An operator naming a chain the catalog does not have must be told which one.
+    #[test]
+    fn a_missing_embed_chain_is_unavailable_and_says_which() {
+        let err = check_embed_chain("embedding-hosted", None, &dims(&[])).unwrap_err();
+        assert!(err.contains("embedding-hosted"), "{err}");
+    }
+
+    #[test]
+    fn a_chain_for_another_capability_is_not_an_embed_chain() {
+        let c = chain(
+            "chat",
+            Capability::TextChat,
+            &[("anthropic", "claude-sonnet-4-5")],
+        );
+        let err = check_embed_chain("chat", Some(&c), &dims(&[])).unwrap_err();
+        assert!(err.contains("embedding"), "{err}");
+    }
+
+    // Two models embed into two different vector spaces: a fallback from one to the other would
+    // index or query with incomparable vectors and silently wreck retrieval. Refuse the chain.
+    #[test]
+    fn an_embed_chain_mixing_models_is_refused() {
+        let c = chain(
+            "embedding",
+            Capability::TextEmbed,
+            &[
+                ("ollama", "mxbai-embed-large"),
+                ("openrouter", "mistral-embed"),
+            ],
+        );
+        let err = check_embed_chain(
+            "embedding",
+            Some(&c),
+            &dims(&[("mxbai-embed-large", 1024), ("mistral-embed", 1024)]),
+        )
+        .unwrap_err();
+        assert!(err.contains("one model"), "{err}");
+    }
+
+    // The same model on two routers is one vector space — a legitimate fallback.
+    #[test]
+    fn an_embed_chain_with_one_model_on_two_routers_is_ready() {
+        let c = chain(
+            "embedding",
+            Capability::TextEmbed,
+            &[
+                ("openrouter", "mistral-embed"),
+                ("mistral", "mistral-embed"),
+            ],
+        );
+        assert!(
+            check_embed_chain("embedding", Some(&c), &dims(&[("mistral-embed", 1024)])).is_ok()
+        );
+    }
+
+    #[test]
+    fn an_embed_chain_whose_model_declares_another_dim_is_refused() {
+        let c = chain(
+            "embedding",
+            Capability::TextEmbed,
+            &[("openai", "text-embedding-3-large")],
+        );
+        let err = check_embed_chain(
+            "embedding",
+            Some(&c),
+            &dims(&[("text-embedding-3-large", 3072)]),
+        )
+        .unwrap_err();
+        assert!(err.contains("3072") && err.contains("1024"), "{err}");
+    }
+
+    // No declared output dimension is not "probably fine": the index is vector(1024) and the
+    // operator has to say what the model emits.
+    #[test]
+    fn an_embed_chain_whose_model_declares_no_dim_is_refused() {
+        let c = chain(
+            "embedding",
+            Capability::TextEmbed,
+            &[("openai", "text-embedding-ada-002")],
+        );
+        let err = check_embed_chain("embedding", Some(&c), &dims(&[])).unwrap_err();
+        assert!(err.contains("output_dim"), "{err}");
+    }
+
+    async fn seeded_pool() -> sqlx::PgPool {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect to a seeded torii database")
+    }
+
+    // Issue #68: production runs no Ollama, so the seeded catalog must offer a hosted, priced,
+    // 1024-dim embedding chain an operator can select — and the local chain must stay valid.
+    #[tokio::test]
+    #[ignore = "requires a seeded torii database (DATABASE_URL)"]
+    async fn the_seeded_catalog_offers_a_hosted_1024_dim_embedding_chain() {
+        let pool = seeded_pool().await;
+        let cfg = torii_core::load_gateway_config(&pool).await.unwrap();
+
+        let hosted = resolve_embed_chain(&pool, &cfg, "embedding-hosted")
+            .await
+            .expect("the hosted embedding chain is ready");
+        let entry = &cfg.chains["embedding-hosted"].models[0];
+        assert_eq!(entry.plane, gateway::types::config::Plane::Cloud);
+        assert_ne!(entry.router.as_deref(), Some("ollama"));
+        let pricing = cfg.models[&hosted.model]
+            .pricing
+            .as_ref()
+            .expect("the hosted model is priced");
+        assert!(
+            pricing.input_per_1k > 0.0,
+            "a hosted embed model is metered, not free"
+        );
+
+        let local = resolve_embed_chain(&pool, &cfg, "embedding")
+            .await
+            .expect("the local embedding chain is still ready");
+        assert_eq!(local.model, "mxbai-embed-large");
     }
 
     #[tokio::test]

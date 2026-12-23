@@ -167,6 +167,19 @@ async fn main() -> anyhow::Result<()> {
     // platform tenant; logs router/model/chain counts on success.
     let config = torii_core::load_gateway_config(&pool).await?;
 
+    // C5 embedding chain (operator config — `TORII_EMBED_CHAIN`, `embedding` as the fallback),
+    // checked against the catalog at boot, before Gateway::new moves the config: one model, a
+    // declared output dimension equal to the `vector(1024)` index. A chain that fails the check
+    // leaves RAG answering "embedding unavailable" with the reason; chat is unaffected.
+    let embed_chain_name =
+        std::env::var("TORII_EMBED_CHAIN").unwrap_or_else(|_| "embedding".into());
+    let embed_chain =
+        crate::rag::embed::resolve_embed_chain(&pool, &config, &embed_chain_name).await;
+    match &embed_chain {
+        Ok(c) => tracing::info!("rag: embedding chain '{}' ready ({})", c.name, c.model),
+        Err(reason) => tracing::error!("rag: embedding unavailable — {reason}"),
+    }
+
     // Build the router_id → env_var_name map before Gateway::new moves config.
     let router_env = keys::router_env_map(&config);
 

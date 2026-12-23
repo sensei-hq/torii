@@ -81,6 +81,29 @@ pub async fn resolve_node(pool: &PgPool, tenant: Uuid, subject: Uuid) -> Result<
     root.ok_or(BudgetError::NoNode)
 }
 
+/// A reserved budget hold. Settle it exactly once: [`Hold::commit`] with the actual spend, or
+/// [`Hold::release`] when the call failed.
+#[must_use = "a hold must be committed or released"]
+pub struct Hold {
+    pool: PgPool,
+    tenant: Uuid,
+    id: Uuid,
+}
+
+impl Hold {
+    /// Commit the hold and record the actual spend on the node path (releases the surplus).
+    pub async fn commit(self, actual: f64) -> Result<(), sqlx::Error> {
+        commit(&self.pool, self.tenant, self.id, actual).await
+    }
+
+    /// Release the hold without spending — frees the reserved headroom.
+    pub async fn release(self) {
+        if let Err(e) = release(&self.pool, self.tenant, self.id).await {
+            tracing::warn!(hold = %self.id, "budgets: release failed: {e}");
+        }
+    }
+}
+
 /// Hard reserve `amount` against `node`'s ancestor path. Maps the DB
 /// `check_violation` (over a hard cap) → [`BudgetError::Exceeded`].
 pub async fn reserve(
@@ -89,7 +112,7 @@ pub async fn reserve(
     node: Uuid,
     amount: f64,
     idem: Option<&str>,
-) -> Result<Uuid, BudgetError> {
+) -> Result<Hold, BudgetError> {
     let res =
         sqlx::query_scalar::<_, Uuid>("select public.budget_reserve($1, $2, $3::numeric, $4)")
             .bind(tenant)
@@ -99,7 +122,11 @@ pub async fn reserve(
             .fetch_one(pool)
             .await;
     match res {
-        Ok(hold) => Ok(hold),
+        Ok(id) => Ok(Hold {
+            pool: pool.clone(),
+            tenant,
+            id,
+        }),
         Err(e) => {
             // 23514 = check_violation — raised by budget_reserve over a hard cap.
             if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23514") {
@@ -111,13 +138,7 @@ pub async fn reserve(
     }
 }
 
-/// Commit a hold and record the actual spend on the node path (releases the surplus).
-pub async fn commit(
-    pool: &PgPool,
-    tenant: Uuid,
-    hold: Uuid,
-    actual: f64,
-) -> Result<(), sqlx::Error> {
+async fn commit(pool: &PgPool, tenant: Uuid, hold: Uuid, actual: f64) -> Result<(), sqlx::Error> {
     sqlx::query("select public.budget_commit($1, $2, $3::numeric)")
         .bind(tenant)
         .bind(hold)
@@ -127,8 +148,7 @@ pub async fn commit(
     Ok(())
 }
 
-/// Release a hold without spending (the inference failed) — frees the reserved headroom.
-pub async fn release(pool: &PgPool, tenant: Uuid, hold: Uuid) -> Result<(), sqlx::Error> {
+async fn release(pool: &PgPool, tenant: Uuid, hold: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("select public.budget_release($1, $2)")
         .bind(tenant)
         .bind(hold)

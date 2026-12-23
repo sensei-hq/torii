@@ -206,13 +206,13 @@ fn build_inference_request(
 /// C3 hot-path preamble: resolve the caller's budget node and hard-reserve a
 /// worst-case estimate BEFORE inference. **Fail-closed** — a token with no tenant,
 /// a caller with no resolvable node, or an over-cap `hard` node is denied (402).
-/// Returns `(tenant, node, hold)` for the commit/release at the end of the call.
+/// Returns `(tenant, node, hold)`; the hold is committed or released at the end of the call.
 pub(crate) async fn reserve_budget(
     state: &SharedState,
     claims: &Claims,
     input_est: u32,
     max_tokens: u32,
-) -> Result<(Uuid, Uuid, Uuid), (StatusCode, String)> {
+) -> Result<(Uuid, Uuid, crate::budgets::Hold), (StatusCode, String)> {
     let tenant = claims.tenant_id.ok_or((
         StatusCode::PAYMENT_REQUIRED,
         "budgeted access required: token carries no tenant".to_string(),
@@ -487,7 +487,7 @@ pub async fn post_chat(
         Ok(r) => r,
         Err(e) => {
             // inference failed — release the hold so no headroom is consumed.
-            let _ = crate::budgets::release(&state.pool, tenant, hold).await;
+            hold.release().await;
             // Don't disclose upstream/provider internals to the client — log server-side.
             tracing::error!("chat: gateway execute error: {}", e);
             return Err((
@@ -521,7 +521,7 @@ pub async fn post_chat(
     let output_tokens = resp.usage.as_ref().map(|u| u.output_tokens);
 
     // C3: commit the actual spend against the reserved hold (releases the surplus).
-    if let Err(e) = crate::budgets::commit(&state.pool, tenant, hold, cost_usd).await {
+    if let Err(e) = hold.commit(cost_usd).await {
         tracing::warn!(
             "chat: budget commit failed (spend not recorded on node): {}",
             e
@@ -763,7 +763,7 @@ pub async fn post_chat_stream(
                 let _ = tx.send(Ok(sse_data(&done_chunk))).await;
 
                 // C3: commit the actual spend against the reserved hold.
-                if let Err(e) = crate::budgets::commit(&state.pool, tenant, hold, cost_usd).await {
+                if let Err(e) = hold.commit(cost_usd).await {
                     tracing::warn!("chat/stream: budget commit failed: {}", e);
                 }
 
@@ -856,7 +856,7 @@ pub async fn post_chat_stream(
             }
             Err(e) => {
                 // inference failed — release the hold (no spend).
-                let _ = crate::budgets::release(&state.pool, tenant, hold).await;
+                hold.release().await;
                 // Don't disclose upstream/provider internals to the client — log server-side.
                 tracing::error!("chat/stream: gateway execute error: {}", e);
                 let _ = tx.send(Ok(sse_error("upstream provider error"))).await;
@@ -1091,7 +1091,7 @@ impl ModelTurn for GatewayModelTurn<'_> {
         let resp = match exec {
             Ok(r) => r,
             Err(e) => {
-                let _ = crate::budgets::release(&self.state.pool, self.tenant, hold).await;
+                hold.release().await;
                 return Err(tools::ToolError::Transport(format!("engine: {e}")));
             }
         };
@@ -1102,7 +1102,7 @@ impl ModelTurn for GatewayModelTurn<'_> {
             .map(|c| c.total_cost)
             .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
             .unwrap_or(0.0);
-        if let Err(e) = crate::budgets::commit(&self.state.pool, self.tenant, hold, cost).await {
+        if let Err(e) = hold.commit(cost).await {
             tracing::warn!("chat/tools: budget commit failed: {e}");
         }
         *self.total_cost.lock().unwrap() += cost;

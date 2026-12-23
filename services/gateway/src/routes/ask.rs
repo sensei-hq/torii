@@ -291,7 +291,7 @@ pub async fn ask(
     let resp = match exec {
         Ok(r) => r,
         Err(e) => {
-            let _ = crate::budgets::release(&state.pool, tenant, hold).await;
+            hold.release().await;
             tracing::error!("ask: gateway execute error: {e}");
             return (StatusCode::BAD_GATEWAY, "upstream provider error").into_response();
         }
@@ -315,7 +315,7 @@ pub async fn ask(
     let input_tokens = resp.usage.as_ref().map(|u| u.input_tokens);
     let output_tokens = resp.usage.as_ref().map(|u| u.output_tokens);
 
-    if let Err(e) = crate::budgets::commit(&state.pool, tenant, hold, cost_usd).await {
+    if let Err(e) = hold.commit(cost_usd).await {
         tracing::warn!("ask: budget commit failed (spend not recorded on node): {e}");
     }
 

@@ -72,11 +72,11 @@ pub async fn post_judge(
             Ok(hold) => match crate::judge::execute_judge(&state, &body.question, &a.content).await
             {
                 Some(run) => {
-                    let _ = crate::budgets::commit(&state.pool, tenant, hold, run.cost).await;
+                    let _ = hold.commit(run.cost).await;
                     run.score
                 }
                 None => {
-                    let _ = crate::budgets::release(&state.pool, tenant, hold).await;
+                    hold.release().await;
                     None
                 }
             },

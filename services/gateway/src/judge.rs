@@ -209,11 +209,11 @@ pub async fn judge_response(
     let run = match execute_judge(&state, &question, &answer).await {
         Some(r) => r,
         None => {
-            let _ = crate::budgets::release(&state.pool, tenant, hold).await;
+            hold.release().await;
             return;
         }
     };
-    let _ = crate::budgets::commit(&state.pool, tenant, hold, run.cost).await;
+    let _ = hold.commit(run.cost).await;
 
     // Persist the judge's own inference_calls row (the judge IS inference).
     let judge_call = InferenceCall {

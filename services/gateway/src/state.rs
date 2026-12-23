@@ -45,7 +45,7 @@ pub struct AppState {
     pub jwks: RwLock<JwkSet>,
     /// F3 per-tenant BYOK credential cache. `None` vault ⇒ BYOK disabled (no KEK) —
     /// `get` returns an empty map and the engine uses the platform/env keys.
-    pub tenant_keys: TenantKeyCache,
+    pub tenant_keys: Arc<TenantKeyCache>,
     /// C5 RAG · object storage for document originals + derived artifacts (signed upload/download).
     pub object_store: Arc<dyn crate::rag::storage::ObjectStore>,
     /// C5 RAG · ingestion orchestrator (parse → redact-at-rest → chunk → embed → index), spawned

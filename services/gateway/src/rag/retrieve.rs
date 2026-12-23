@@ -13,7 +13,7 @@ use pgvector::Vector;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::embed::Embedder;
+use super::embed::{EmbedCaller, Embedder};
 use super::{signals, RagError, RetrievalConfig};
 
 /// A retrieval request (the service_role path carries the caller's `profile_id` explicitly).
@@ -151,7 +151,15 @@ impl RetrievalEngine for HybridRetriever {
     ) -> Result<RetrieveResult, RagError> {
         let t0 = Instant::now();
         // Embed the query (validate_dims enforced inside the embedder).
-        let embedded = self.embedder.embed(std::slice::from_ref(&q.text)).await?;
+        // The caller pays for their query's embedding (and their tenant's BYOK keys serve it).
+        let caller = EmbedCaller {
+            tenant,
+            subject: q.profile_id,
+        };
+        let embedded = self
+            .embedder
+            .embed(&caller, std::slice::from_ref(&q.text))
+            .await?;
         let qvec = embedded
             .into_iter()
             .next()
@@ -293,8 +301,15 @@ mod integration {
     }
 
     async fn embed(texts: &[&str]) -> Vec<Vec<f32>> {
+        let caller = crate::rag::embed::EmbedCaller {
+            tenant: Uuid::nil(),
+            subject: Uuid::nil(),
+        };
         StubEmbedder
-            .embed(&texts.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .embed(
+                &caller,
+                &texts.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
             .await
             .unwrap()
     }

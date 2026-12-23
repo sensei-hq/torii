@@ -17,7 +17,10 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    auth::Claims, rag::retrieve::RetrieveQuery, routes::rpc::authorize, state::SharedState,
+    auth::Claims,
+    rag::{retrieve::RetrieveQuery, RagError},
+    routes::rpc::authorize,
+    state::SharedState,
 };
 
 #[derive(Deserialize)]
@@ -81,9 +84,17 @@ pub async fn retrieve(
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
         Err(e) => {
             tracing::error!("retrieve (space {space_id}): {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "retrieval failed").into_response()
+            rag_error_response(&e).into_response()
         }
     }
+}
+
+/// The HTTP answer for a failed retrieval. Not yet differentiated: every failure is a 500.
+pub(crate) fn rag_error_response(_e: &RagError) -> (StatusCode, String) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "retrieval failed".to_string(),
+    )
 }
 
 /// `GET /v1/spaces/{space_id}/retrieval-config` — capability `doc.read`. Returns the resolved

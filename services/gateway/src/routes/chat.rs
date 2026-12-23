@@ -1360,9 +1360,14 @@ mod tests {
             AdapterRegistry::new(),
             CircuitBreakerManager::new(CircuitBreakerConfig::default()),
         ));
-        let embedder: Arc<dyn crate::rag::embed::Embedder> = Arc::new(
-            crate::rag::embed::EngineEmbedder::new(gateway.clone(), "embedding".into()),
-        );
+        let tenant_keys = Arc::new(crate::state::TenantKeyCache::new(None));
+        let embedder: Arc<dyn crate::rag::embed::Embedder> =
+            Arc::new(crate::rag::embed::EngineEmbedder::new(
+                gateway.clone(),
+                pool.clone(),
+                tenant_keys.clone(),
+                Err("no embedding chain in this test state".into()),
+            ));
         let object_store: Arc<dyn crate::rag::storage::ObjectStore> = Arc::new(
             crate::rag::storage::SupabaseStorage::new("http://127.0.0.1:1", "", "documents"),
         );
@@ -1383,7 +1388,7 @@ mod tests {
             pool,
             gateway,
             jwks: tokio::sync::RwLock::new(jsonwebtoken::jwk::JwkSet { keys: Vec::new() }),
-            tenant_keys: crate::state::TenantKeyCache::new(None),
+            tenant_keys,
             object_store,
             ingestor,
             retriever,

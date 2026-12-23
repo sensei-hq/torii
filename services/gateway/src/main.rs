@@ -206,17 +206,20 @@ async fn main() -> anyhow::Result<()> {
 
     // F3 BYOK: build the per-tenant credential cache from the env KEK. An absent/invalid KEK
     // ⇒ BYOK disabled (env/platform keys still serve) — the gateway still starts.
-    let tenant_keys = crate::state::build_tenant_key_cache(pool.clone()).await;
+    let tenant_keys = Arc::new(crate::state::build_tenant_key_cache(pool.clone()).await);
 
     // C5 RAG wiring — config-driven, no-hardcoded-ops (chain / model / bucket from env):
     //   embedder  → the sensei engine over a named embedding chain (mock↔prod seam),
     //   store     → Supabase Storage (originals + derived artifacts, signed URLs),
     //   ingestor  → parse → redact-at-rest → chunk → embed → index (spawned per ingest request),
     //   retriever → hybrid_search (dense pgvector + BM25 fused by RRF, isolation in-query).
-    let embed_chain = std::env::var("TORII_EMBED_CHAIN").unwrap_or_else(|_| "embedding".into());
-    let embedder: Arc<dyn crate::rag::embed::Embedder> = Arc::new(
-        crate::rag::embed::EngineEmbedder::new(gateway.clone(), embed_chain),
-    );
+    let embedder: Arc<dyn crate::rag::embed::Embedder> =
+        Arc::new(crate::rag::embed::EngineEmbedder::new(
+            gateway.clone(),
+            pool.clone(),
+            tenant_keys.clone(),
+            embed_chain,
+        ));
     let object_store: Arc<dyn crate::rag::storage::ObjectStore> =
         Arc::new(crate::rag::storage::SupabaseStorage::from_env());
     let embed_model =

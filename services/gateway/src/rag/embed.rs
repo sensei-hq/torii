@@ -102,14 +102,23 @@ impl Embedder for WrongDimStubEmbedder {
 /// (default `mxbai-embed-large`, 1024-dim) + chain are operator config (no-hardcoded-ops); the same
 /// `EngineEmbedder` serves whether the chain binds an in-process embedded model (feature
 /// `embed-local`) or a cloud/ollama model.
+///
+/// An embedding has no tenant to charge a platform allowance to (DECISIONS §12 (c)), so it is
+/// never served on the operator's provider keys: the routers the operator allowance covers
+/// (`operator_routers`) are excluded from every embedding call.
 pub struct EngineEmbedder {
     gw: Arc<gateway::Gateway>,
     chain: String,
+    operator_routers: Vec<String>,
 }
 
 impl EngineEmbedder {
-    pub fn new(gw: Arc<gateway::Gateway>, chain: String) -> Self {
-        Self { gw, chain }
+    pub fn new(gw: Arc<gateway::Gateway>, chain: String, operator_routers: Vec<String>) -> Self {
+        Self {
+            gw,
+            chain,
+            operator_routers,
+        }
     }
 }
 
@@ -122,7 +131,7 @@ impl Embedder for EngineEmbedder {
         // Config-driven: the named embedding chain binds the 1024-dim model (mxbai-embed-large),
         // whether that is an in-process embedded adapter (feature `embed-local`) or a cloud/ollama
         // model — no-hardcoded-ops. allow_fallback walks the chain's circuit-broken alternates.
-        let req = InferenceRequest {
+        let mut req = InferenceRequest {
             capability: Capability::TextEmbed,
             model: None,
             router: None,
@@ -146,6 +155,7 @@ impl Embedder for EngineEmbedder {
             project_id: None,
             credential_policy: Default::default(),
         };
+        crate::keys::TenantRouterPolicy::exclude(&mut req, &self.operator_routers);
         let resp = self
             .gw
             .execute(&req)

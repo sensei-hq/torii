@@ -127,9 +127,12 @@ pub(crate) fn test_state(
     tenant_keys: TenantKeyCache,
     byok_enabled: bool,
 ) -> SharedState {
-    let embedder: Arc<dyn crate::rag::embed::Embedder> = Arc::new(
-        crate::rag::embed::EngineEmbedder::new(gateway.clone(), "embedding".into()),
-    );
+    let embedder: Arc<dyn crate::rag::embed::Embedder> =
+        Arc::new(crate::rag::embed::EngineEmbedder::new(
+            gateway.clone(),
+            "embedding".into(),
+            router_policy.operator_served(),
+        ));
     let object_store: Arc<dyn crate::rag::storage::ObjectStore> = Arc::new(
         crate::rag::storage::SupabaseStorage::new("http://127.0.0.1:1", "", "documents"),
     );

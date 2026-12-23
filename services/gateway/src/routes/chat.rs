@@ -382,17 +382,43 @@ pub(crate) async fn inject_tenant_credentials(
     }
 }
 
-/// Run a tenant's call, holding the operator's keys to the tenant's platform allowance
-/// (DECISIONS §12 (c)). When the request could reach a router on an operator key, its
-/// worst-case `estimate` is reserved against the allowance first; if the allowance cannot cover
-/// it (or cannot be read), those routers are excluded and `creds` records why, so a refusal
-/// names the remedy. The hold is settled with the cost the operator key actually served. A call
-/// refused for want of a usable provider is recorded in the tenant's audit log
-/// (`inference.refused`, with the [`refusal_code`] as `data.code`). Every tenant call path runs
-/// through here, after [`inject_tenant_credentials`].
+/// Run a tenant's call ([`execute_within_allowance`]) and record a call refused for want of a
+/// usable provider in the tenant's audit log (`inference.refused`, with the [`refusal_code`]
+/// as `data.code`). Every user-facing tenant call path (`/v1/chat`, its stream and tool turns,
+/// `/v1/ask`) runs through here, after [`inject_tenant_credentials`].
 pub(crate) async fn execute_tenant_call(
     state: &SharedState,
     claims: &Claims,
+    tenant: Uuid,
+    ireq: &mut InferenceRequest,
+    creds: &mut TenantCredentials,
+    estimate: f64,
+) -> Result<InferenceResponse, gateway::types::error::GatewayError> {
+    let result = execute_within_allowance(state, tenant, ireq, creds, estimate).await;
+    if let Some(code) = result.as_ref().err().and_then(|e| refusal_code(e, creds)) {
+        crate::routes::rpc::audit_data(
+            state,
+            tenant,
+            Uuid::parse_str(&claims.sub).ok(),
+            "inference.refused",
+            "tenant",
+            Some(tenant),
+            serde_json::json!({ "code": code }),
+        )
+        .await;
+    }
+    result
+}
+
+/// Run a tenant's call on the engine, holding the operator's keys to the tenant's platform
+/// allowance (DECISIONS §12 (c)). When the request could reach a router on an operator key, its
+/// worst-case `estimate` is reserved against the allowance first; if the allowance cannot cover
+/// it (or cannot be read), those routers are excluded and `creds` records why, so a refusal
+/// names the remedy. The hold is settled with the cost the operator key actually served. Every
+/// engine call made for a tenant runs through here — [`execute_tenant_call`] and the quality
+/// judge (`crate::judge`) — after [`inject_tenant_credentials`].
+pub(crate) async fn execute_within_allowance(
+    state: &SharedState,
     tenant: Uuid,
     ireq: &mut InferenceRequest,
     creds: &mut TenantCredentials,
@@ -427,18 +453,6 @@ pub(crate) async fn execute_tenant_call(
         if let Err(e) = crate::allowance::settle(&state.pool, tenant, reserved, spent).await {
             tracing::error!(?e, "chat: platform allowance settle failed");
         }
-    }
-    if let Some(code) = result.as_ref().err().and_then(|e| refusal_code(e, creds)) {
-        crate::routes::rpc::audit_data(
-            state,
-            tenant,
-            Uuid::parse_str(&claims.sub).ok(),
-            "inference.refused",
-            "tenant",
-            Some(tenant),
-            serde_json::json!({ "code": code }),
-        )
-        .await;
     }
     result
 }

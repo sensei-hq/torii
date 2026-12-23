@@ -149,6 +149,12 @@ impl TenantRouterPolicy {
         without_credential(&self.operator_served, ireq)
     }
 
+    /// Every router the operator allowance covers, whatever the request. A call with no
+    /// tenant to charge (RAG embeddings) excludes them all.
+    pub fn operator_served(&self) -> Vec<String> {
+        self.operator_served.iter().cloned().collect()
+    }
+
     /// Add `routers` to the request's `routing.ignore` list, so the engine never selects them.
     /// Returns whether there was anything to exclude.
     pub fn exclude(ireq: &mut InferenceRequest, routers: &[String]) -> bool {
@@ -283,7 +289,8 @@ pub fn is_provider_not_connected(err: &GatewayError, excluded: bool) -> bool {
 }
 
 /// Run a tenant's call on the engine. Every tenant call path (`/v1/chat`, its stream and tool
-/// turns, `/v1/ask`) executes through here, after [`TenantRouterPolicy::restrict`].
+/// turns, `/v1/ask`, the quality judge) executes through here, after
+/// [`TenantRouterPolicy::restrict`].
 ///
 /// The engine keeps one lockout per endpoint, whoever's credential the attempt presented. A
 /// provider limit reported on a tenant's own credential (a 401, exhausted credits, a rate

@@ -205,9 +205,12 @@ async fn main() -> anyhow::Result<()> {
     //   ingestor  → parse → redact-at-rest → chunk → embed → index (spawned per ingest request),
     //   retriever → hybrid_search (dense pgvector + BM25 fused by RRF, isolation in-query).
     let embed_chain = std::env::var("TORII_EMBED_CHAIN").unwrap_or_else(|_| "embedding".into());
-    let embedder: Arc<dyn crate::rag::embed::Embedder> = Arc::new(
-        crate::rag::embed::EngineEmbedder::new(gateway.clone(), embed_chain),
-    );
+    let embedder: Arc<dyn crate::rag::embed::Embedder> =
+        Arc::new(crate::rag::embed::EngineEmbedder::new(
+            gateway.clone(),
+            embed_chain,
+            router_policy.operator_served(),
+        ));
     let object_store: Arc<dyn crate::rag::storage::ObjectStore> =
         Arc::new(crate::rag::storage::SupabaseStorage::from_env());
     let embed_model =

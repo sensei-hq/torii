@@ -33,7 +33,7 @@ use gateway::types::config::{
     ChainEntry, FallbackChainConfig, FallbackTrigger, GatewayConfig, ModelConfig, Plane,
     RouterConfig,
 };
-use gateway::Gateway;
+use gateway::{Gateway, GatewayError};
 
 /// Build the in-process gateway: register the fallback + embedded-llama
 /// adapters and wire the baseline local-chat config, returning a shared handle
@@ -127,7 +127,8 @@ pub(crate) fn ollama_models_dir() -> PathBuf {
 }
 
 /// Baseline local config: one `embedded-llama` router, one `gemma2:2b` chat
-/// model wired to it, and a `local-chat` fallback chain for `TextChat`.
+/// model wired to it, and a `local-chat` fallback chain for `TextChat`. Other
+/// installed models are added on first use by [`ensure_local_model`].
 ///
 /// The `embedded-llama` [`RouterConfig`] entry is load-bearing, not decorative:
 /// the engine's config validation requires every model's `provider` to have a
@@ -157,30 +158,7 @@ pub(crate) fn baseline_local_config() -> GatewayConfig {
     );
 
     let mut models: HashMap<String, ModelConfig> = HashMap::new();
-    models.insert(
-        "gemma2:2b".into(),
-        ModelConfig {
-            id: "gemma2:2b".into(),
-            // The id the resolver keys on when locating the GGUF bytes in the
-            // managed dir / Ollama cache.
-            api_model_id: Some("gemma2:2b".into()),
-            provider: "embedded-llama".into(),
-            capabilities: vec![Capability::TextChat],
-            context_window: 8_192,
-            max_output_tokens: 1_024,
-            pricing: None,
-            family: None, // MIG-3 (v0.4.6): panel distinctness lineage; None ⇒ id-is-family
-            // SP-CAT: no catalog metadata for an embedded local model — it has no
-            // free-tier terms or cost band to declare. None ⇒ the engine derives what it can.
-            catalog: None,
-            // The embedded llama.cpp adapter rejects tools, images and schema-constrained
-            // output; declaring that lets the engine skip this model up front rather than
-            // dispatch a request it can only refuse.
-            supports_structured_output: false,
-            supports_tool_calling: false,
-            supports_vision: false,
-        },
-    );
+    models.insert("gemma2:2b".into(), local_model_config("gemma2:2b"));
 
     let mut chains: HashMap<String, FallbackChainConfig> = HashMap::new();
     chains.insert(
@@ -216,6 +194,61 @@ pub(crate) fn baseline_local_config() -> GatewayConfig {
     }
 }
 
+/// The engine's config entry for an installed local chat model `id`, served by the
+/// `embedded-llama` adapter.
+fn local_model_config(id: &str) -> ModelConfig {
+    ModelConfig {
+        id: id.into(),
+        // The id the resolver keys on when locating the GGUF bytes in the
+        // managed dir / Ollama cache.
+        api_model_id: Some(id.into()),
+        provider: "embedded-llama".into(),
+        capabilities: vec![Capability::TextChat],
+        context_window: 8_192,
+        max_output_tokens: 1_024,
+        pricing: None,
+        family: None, // MIG-3 (v0.4.6): panel distinctness lineage; None ⇒ id-is-family
+        // SP-CAT: no catalog metadata for an embedded local model — it has no
+        // free-tier terms or cost band to declare. None ⇒ the engine derives what it can.
+        catalog: None,
+        // The embedded llama.cpp adapter rejects tools, images and schema-constrained
+        // output; declaring that lets the engine skip this model up front rather than
+        // dispatch a request it can only refuse.
+        supports_structured_output: false,
+        supports_tool_calling: false,
+        supports_vision: false,
+    }
+}
+
+/// Make sure the engine config has an entry for local model `id`, so a direct
+/// `embedded-llama` + `id` call gets past selection (gateway v0.17.0 refuses a model
+/// it has no config for with `ModelNotFound`; v0.16's `local-chat` walk sent any
+/// model id to the adapter). The baseline registers only `gemma2:2b`; any other
+/// installed model is added on first use. Entries are only ever added, under one
+/// lock, so a concurrent turn never sees a model it needs disappear.
+pub(crate) async fn ensure_local_model(gw: &Gateway, id: &str) -> Result<(), GatewayError> {
+    static CONFIG_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = CONFIG_EDIT.lock().await;
+
+    let known: Vec<String> = gw
+        .list_models()
+        .await?
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+        .collect();
+    if known.iter().any(|k| k == id) {
+        return Ok(());
+    }
+    let mut config = baseline_local_config();
+    for model in known.iter().map(String::as_str).chain([id]) {
+        config
+            .models
+            .entry(model.to_owned())
+            .or_insert_with(|| local_model_config(model));
+    }
+    gw.try_update_config(config).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +278,29 @@ mod tests {
         assert!(!model.supports_structured_output);
         assert!(!model.supports_tool_calling);
         assert!(!model.supports_vision);
+    }
+
+    /// Registering a second local model keeps the first: entries are only ever added, so a
+    /// turn on one model never loses its config to a concurrent turn on another.
+    #[tokio::test]
+    async fn ensuring_local_models_only_ever_adds_entries() {
+        let gw = Gateway::new(
+            baseline_local_config(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        );
+        ensure_local_model(&gw, "llama3.2:3b").await.unwrap();
+        ensure_local_model(&gw, "qwen2.5-coder:1.5b").await.unwrap();
+        ensure_local_model(&gw, "llama3.2:3b").await.unwrap();
+        let mut ids: Vec<String> = gw
+            .list_models()
+            .await
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["gemma2:2b", "llama3.2:3b", "qwen2.5-coder:1.5b"]);
+        assert!(gw.chains().await.contains_key("local-chat"));
     }
 }

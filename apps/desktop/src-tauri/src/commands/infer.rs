@@ -89,6 +89,7 @@ async fn local_chat_turn(
     system: Option<String>,
     max_tokens: Option<u32>,
 ) -> Result<InferenceResponse, GatewayError> {
+    crate::gateway::ensure_local_model(gw, &model).await?;
     let req = local_chat_request(messages, model, system, max_tokens);
     gw.execute(&req).await
 }
@@ -97,7 +98,8 @@ async fn local_chat_turn(
 ///
 /// A direct `embedded-llama` + `model` call: gateway v0.17.0 refuses `chain` + `model`
 /// without a `router` (it used to walk `local-chat` and send `model` to the same
-/// in-process adapter, which is what the direct call does).
+/// in-process adapter). The direct call needs `model` in the engine config, which
+/// [`local_chat_turn`] ensures first.
 fn local_chat_request(
     messages: Vec<Message>,
     model: String,

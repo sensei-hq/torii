@@ -818,3 +818,63 @@ end $$;
   drop extension dblink;
 \endif
 \echo 'BUDGET HOLD EXPIRY SNAPSHOT TEST PASSED'
+
+\echo '== C3 hold renewal: a hold its call keeps renewing outlives its first expiry =='
+begin;
+  insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000001b1',(select id from core.org_units where tenant_id='00000000-0000-0000-0000-000000000000' and parent_id is null),1,'RenewOrg',false,'t'),
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000001b2','b0d0e000-0000-0000-0000-0000000001b1',3,'RenewUser',true,'t');
+  insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,enforcement,modified_by) values
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000001b1','b0d0e000-0000-0000-0000-0000000001b1',1,'hard','t'),
+    ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-0000000001b2','b0d0e000-0000-0000-0000-0000000001b2',null,'hard','t');
+  do $$
+  declare
+    t     constant uuid := '00000000-0000-0000-0000-000000000000';
+    org   constant uuid := 'b0d0e000-0000-0000-0000-0000000001b1';
+    usr   constant uuid := 'b0d0e000-0000-0000-0000-0000000001b2';
+    h1    uuid;
+    h2    uuid;
+    ok    boolean;
+  begin
+    h1 := public.budget_reserve(t, usr, 0.9);
+    -- its first expiry has passed, but the call is still running and renews it.
+    update public.budget_holds set expires_at = now() - interval '1 second' where id = h1;
+    ok := public.budget_extend_hold(t, h1, 30);
+    if not ok or (select expires_at from public.budget_holds where id = h1) <> now() + interval '30 seconds' then
+      raise exception 'FAIL: renewing a live hold did not move its expiry to now + ttl'; end if;
+
+    -- neither the sweep nor a reserve on its path frees it, so the cap still holds.
+    if public.budget_expire_holds(t) <> 0 or (select status from public.budget_holds where id = h1) <> 'active' then
+      raise exception 'FAIL: the sweep freed a renewed hold'; end if;
+    begin
+      h2 := public.budget_reserve(t, usr, 0.9);
+      raise exception 'FAIL: a reserve took the headroom of a renewed hold';
+    exception when check_violation then null;
+    end;
+    if (select reserved_amount from governance.nodes where id = org) <> 0.9 then
+      raise exception 'FAIL: a renewed hold lost its reserve'; end if;
+
+    -- a hold that is no longer active is not renewed (nor brought back).
+    perform public.budget_commit(t, h1, 0.4);
+    if public.budget_extend_hold(t, h1, 30) or (select status from public.budget_holds where id = h1) <> 'committed' then
+      raise exception 'FAIL: a settled hold was renewed'; end if;
+    h2 := public.budget_reserve(t, usr, 0.5);
+    update public.budget_holds set expires_at = now() - interval '1 second' where id = h2;
+    perform public.budget_expire_holds(t);
+    if public.budget_extend_hold(t, h2, 30) or (select status from public.budget_holds where id = h2) <> 'expired'
+       or (select reserved_amount from governance.nodes where id = org) <> 0 then
+      raise exception 'FAIL: an expired hold was renewed'; end if;
+
+    -- a hold of another tenant is not renewed, and the ttl must be positive.
+    if public.budget_extend_hold('11111111-1111-1111-1111-111111111111', h2, 30) then
+      raise exception 'FAIL: a hold was renewed through another tenant'; end if;
+    begin
+      perform public.budget_extend_hold(t, h2, 0);
+      raise exception 'FAIL: a hold was renewed with a ttl of 0';
+    exception when invalid_parameter_value then null;
+    end;
+
+    raise notice 'C3 hold renewal ✓';
+  end $$;
+rollback;
+\echo 'BUDGET HOLD RENEWAL TEST PASSED'

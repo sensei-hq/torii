@@ -1456,6 +1456,61 @@ mod tests {
         }
     }
 
+    /// Only spend an operator key served is charged to the platform allowance: the serving
+    /// attempt ran on the operator's credential, on a router that could reach it. A call served
+    /// on the tenant's own key, or on a keyless router, charges nothing.
+    #[test]
+    fn only_spend_served_on_an_operator_key_counts_against_the_allowance() {
+        use gateway::types::cost::Cost;
+        use gateway::types::credential::CredentialSource;
+        use gateway::types::trace::{Attempt, AttemptStatus};
+        fn served_by(router: &str, source: CredentialSource) -> InferenceResponse {
+            InferenceResponse {
+                decisions: None,
+                routing: None,
+                success: true,
+                content: Some("ok".into()),
+                embeddings: None,
+                transcription: None,
+                audio: None,
+                images: None,
+                videos: None,
+                model: Some("m".into()),
+                usage: None,
+                tool_calls: Vec::new(),
+                estimated_cost: None,
+                actual_cost: Some(Cost {
+                    total_cost: 0.25,
+                    ..Cost::zero()
+                }),
+                attribution: None,
+                finish_reason: None,
+                reranked: None,
+                attempts: vec![Attempt {
+                    sequence: 1,
+                    adapter: router.into(),
+                    model: "m".into(),
+                    api_model_id: "m".into(),
+                    status: AttemptStatus::Success,
+                    duration_ms: 1,
+                    tokens: None,
+                    cost: None,
+                    error: None,
+                    fallback_triggered: false,
+                    location: None,
+                    credential_source: Some(source),
+                }],
+            }
+        }
+        let operator_routers = vec!["cloud".to_string()];
+        let on_operator = served_by("cloud", CredentialSource::Operator);
+        assert_eq!(operator_spend(&on_operator, &operator_routers), 0.25);
+        let on_own_key = served_by("cloud", CredentialSource::Caller);
+        assert_eq!(operator_spend(&on_own_key, &operator_routers), 0.0);
+        let keyless = served_by("local", CredentialSource::Operator);
+        assert_eq!(operator_spend(&keyless, &operator_routers), 0.0);
+    }
+
     // A 2-attempt response (primary failed → local fallback answered) becomes a trace whose
     // attempt chain preserves order + the fallback error, and whose status mirrors success —
     // the per-call "why this model" data Activity/Requests replay.

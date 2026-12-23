@@ -113,7 +113,18 @@ fn estimate_input_tokens(req: &ChatRequest) -> u32 {
 }
 
 /// Refuse a request the engine would refuse for its addressing, before anything is spent.
-fn check_addressing(_req: &ChatRequest) -> Result<(), (StatusCode, String)> {
+///
+/// gateway v0.17.0 refuses `chain` + `model` without a `router` (a chain selects its own
+/// model, so the model beside it could never be the one priced and billed). `/v1/chat`
+/// never sets a `router`, so naming both is always refused — as the caller's 400, not as the
+/// 502 an engine refusal after the budget reserve would become.
+fn check_addressing(req: &ChatRequest) -> Result<(), (StatusCode, String)> {
+    if req.chain.is_some() && req.model.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "send either `chain` or `model`, not both: a chain selects its own model".to_string(),
+        ));
+    }
     Ok(())
 }
 

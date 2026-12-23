@@ -82,6 +82,10 @@ pub async fn infer(
 }
 
 /// The engine request for one local chat turn on `model`.
+///
+/// A direct `embedded-llama` + `model` call: gateway v0.17.0 refuses `chain` + `model`
+/// without a `router` (it used to walk `local-chat` and send `model` to the same
+/// in-process adapter, which is what the direct call does).
 fn local_chat_request(
     messages: Vec<Message>,
     model: String,
@@ -91,8 +95,8 @@ fn local_chat_request(
     InferenceRequest {
         capability: Capability::TextChat,
         model: Some(model),
-        router: None,
-        chain: Some("local-chat".into()),
+        router: Some("embedded-llama".into()),
+        chain: None,
         payload: Payload::Chat {
             messages,
             system,
@@ -112,7 +116,7 @@ fn local_chat_request(
         budget: None,
         // MIG-3 (v0.4.6): AUTH/panel/consensus addressing — unused on the local plane.
         auth: None,
-        // SP-ROUTE-1: the local chain's own order is the policy.
+        // SP-ROUTE-1: a direct call has one candidate; no routing preferences.
         routing: None,
         panel: None,
         consensus: None,

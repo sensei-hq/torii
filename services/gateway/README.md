@@ -57,6 +57,40 @@ call's stored trace records whose credential served every attempt (`credential_s
 `operator`), never the value. Platform-internal calls that carry no tenant credential (the C6 judge,
 RAG embedding) get no operator env key for a router outside the allowance either.
 
+### Platform allowance
+
+On a router the allowance covers, the operator's key serves a tenant only within the tenant's
+**platform allowance** (`governance.platform_allowances`, USD): before the call, its worst-case
+estimate is reserved against `amount - spent - reserved` in one conditional UPDATE; if that does not
+cover it, the operator-key routers are excluded from the call, and a call left with nothing to serve
+it answers `403 {"code":"platform_allowance_exhausted"}`. After the call the hold settles with the
+cost the operator key actually served (a call on the tenant's own key or a keyless router charges
+nothing). A tenant with no allowance row reads as $0.
+
+The operator (a member of the platform tenant holding `budget.write`) reads and sets a tenant's
+allowance with `POST /rpc/platform/allowances/get` `{tenant_id}` (amount, spent, reserved, remaining)
+and `POST /rpc/platform/allowances/set` `{tenant_id, amount}`; each change is audited in the tenant as
+`platform.allowance.set` with the new and previous amounts. Anyone else gets 403.
+
+A call refused for want of a usable provider (`provider_not_connected`,
+`platform_allowance_exhausted`, `credential_service_unavailable`) is recorded in the tenant's audit
+log as `inference.refused`, with the code as `data.code`.
+
+### New self-serve orgs
+
+`POST /rpc/orgs/create` seeds a new org with two operator settings, both $0 when unset (an invalid
+value is logged and read as $0):
+
+| Setting | Seeds |
+|---|---|
+| `TORII_NEW_ORG_ROOT_CAP_USD` | the root budget's **finite** hard cap (never uncapped); the owner raises it in Budgets |
+| `TORII_TRIAL_ALLOWANCE_USD` | the org's platform allowance (the trial amount) |
+
+With the defaults, a new org without a provider of its own makes no paid call: the first answer is
+`402 budget_exceeded` until the owner gives the root budget room, then `403 provider_not_connected`
+(or `platform_allowance_exhausted` where operator keys are allowed) until a provider is connected.
+The boot log reports both (`new orgs: root budget $…, platform allowance $…`).
+
 When a tenant's credentials cannot be used — the vault fails to read or decrypt them, or BYOK is off on
 the instance because no KEK resolved at boot — a call that would otherwise be refused answers
 `503 {"code":"credential_service_unavailable"}` instead, since connecting a provider would not help.

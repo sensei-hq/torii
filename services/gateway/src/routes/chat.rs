@@ -2161,4 +2161,104 @@ mod tests {
             );
         }
     }
+
+    /// A connection to the test database (DATABASE_URL).
+    async fn test_pool() -> sqlx::PgPool {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect DATABASE_URL")
+    }
+
+    /// A newly onboarded org on `gw`, with room in its own root budget and `allowance` USD of
+    /// platform allowance.
+    async fn org_with_allowance(
+        pool: &sqlx::PgPool,
+        gw: gateway::Gateway,
+        policy: crate::keys::TenantRouterPolicy,
+        allowance: f64,
+    ) -> (SharedState, Uuid, Uuid) {
+        let state = crate::state::test_state(
+            pool.clone(),
+            std::sync::Arc::new(gw),
+            policy,
+            crate::state::TenantKeyCache::new(None),
+            true, // tenant credentials enabled; this tenant has none
+        );
+        let (tenant, actor) = onboarded_org(&state).await;
+        sqlx::query("update governance.nodes set cap_amount = 10 where tenant_id = $1")
+            .bind(tenant)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("update governance.platform_allowances set amount = $2 where tenant_id = $1")
+            .bind(tenant)
+            .bind(allowance)
+            .execute(pool)
+            .await
+            .unwrap();
+        (state, tenant, actor)
+    }
+
+    /// `(spent_amount, reserved_amount)` of the tenant's platform allowance.
+    async fn allowance_use(pool: &sqlx::PgPool, tenant: Uuid) -> (f64, f64) {
+        sqlx::query_as(
+            "select spent_amount::float8, reserved_amount::float8 \
+               from governance.platform_allowances where tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// The quality judge is held to the platform allowance like any other tenant call: on a
+    /// $0 allowance, a judge chain served on the operator's key never reaches the provider;
+    /// within an allowance it is served.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn the_judge_is_served_on_operator_keys_only_within_the_platform_allowance() {
+        use crate::keys::tests::{calls, engine, CLOUD};
+        let pool = test_pool().await;
+        let judge = |state: SharedState, tenant, actor| async move {
+            crate::routes::judge::post_judge(
+                Extension(owner_claims(tenant, actor)),
+                State(state),
+                Json(crate::routes::judge::JudgeRequest {
+                    question: "q".into(),
+                    answers: vec![crate::routes::judge::JudgeAnswer {
+                        id: "a".into(),
+                        content: "an answer".into(),
+                    }],
+                }),
+            )
+            .await
+        };
+
+        let (gw, policy, seen) = engine(&[CLOUD], &crate::keys::OperatorKeyAllowance::All).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 0.0).await;
+        let at_zero = judge(state, tenant, actor).await;
+        let calls_at_zero = calls(&seen, CLOUD);
+        drop_org(&pool, tenant, actor).await;
+
+        let (gw, policy, seen) = engine(&[CLOUD], &crate::keys::OperatorKeyAllowance::All).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 1.0).await;
+        let within = judge(state, tenant, actor).await;
+        let calls_within = calls(&seen, CLOUD);
+        let (_spent, reserved) = allowance_use(&pool, tenant).await;
+        drop_org(&pool, tenant, actor).await;
+
+        assert!(
+            at_zero.is_ok(),
+            "an unjudged answer scores null, not an error"
+        );
+        assert_eq!(
+            calls_at_zero, 0,
+            "a $0 allowance must not reach the provider"
+        );
+        assert!(within.is_ok());
+        assert!(calls_within > 0, "within the allowance the judge is served");
+        assert_eq!(reserved, 0.0, "the judge's holds are settled");
+    }
 }

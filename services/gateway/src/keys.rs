@@ -324,7 +324,7 @@ fn attempts_of(err: &GatewayError) -> &[Attempt] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use gateway::adapters::capability::{ChatModel, Model};
+    use gateway::adapters::capability::{ChatModel, EmbedModel, Model};
     use gateway::adapters::AdapterRegistry;
     use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
     use gateway::types::capability::Capability;
@@ -339,7 +339,7 @@ pub(crate) mod tests {
 
     pub(crate) const CLOUD: &str = "cloud";
     const OTHER: &str = "other";
-    const LOCAL: &str = "local";
+    pub(crate) const LOCAL: &str = "local";
 
     fn tenant_key() -> String {
         format!("sk-{}", "tenant-0f1e2d3c4b5a6978")
@@ -364,7 +364,7 @@ pub(crate) mod tests {
             api_model_id: None,
             provider: router.to_string(),
             family: None,
-            capabilities: vec![Capability::TextChat],
+            capabilities: vec![Capability::TextChat, Capability::TextEmbed],
             context_window: 4096,
             max_output_tokens: 1024,
             pricing: None,
@@ -376,7 +376,8 @@ pub(crate) mod tests {
     }
 
     /// Two key-requiring routers (`cloud`, `other`) and one that needs no key (`local`),
-    /// with a `chat` chain over the routers named in `chain`, in order.
+    /// with a `chat` chain over the routers named in `chain`, in order, and `judge` and
+    /// `embedding` chains over the same routers.
     fn config(chain: &[&str]) -> GatewayConfig {
         let mut config = GatewayConfig::default();
         config
@@ -390,25 +391,31 @@ pub(crate) mod tests {
             let id = format!("{r}-model");
             config.models.insert(id.clone(), model(&id, r));
         }
-        config.chains.insert(
-            "chat".into(),
-            FallbackChainConfig {
-                id: "chat".into(),
-                capability: Capability::TextChat,
-                models: chain
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| ChainEntry {
-                        model: format!("{r}-model"),
-                        router: Some(r.to_string()),
-                        api_model_id: None,
-                        priority: i as u8 + 1,
-                        plane: Default::default(),
-                    })
-                    .collect(),
-                fallback_triggers: vec![],
-            },
-        );
+        for (id, capability) in [
+            ("chat", Capability::TextChat),
+            ("judge", Capability::TextChat),
+            ("embedding", Capability::TextEmbed),
+        ] {
+            config.chains.insert(
+                id.into(),
+                FallbackChainConfig {
+                    id: id.into(),
+                    capability,
+                    models: chain
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| ChainEntry {
+                            model: format!("{r}-model"),
+                            router: Some(r.to_string()),
+                            api_model_id: None,
+                            priority: i as u8 + 1,
+                            plane: Default::default(),
+                        })
+                        .collect(),
+                    fallback_triggers: vec![],
+                },
+            );
+        }
         config
     }
 
@@ -447,11 +454,23 @@ pub(crate) mod tests {
         }
     }
 
-    /// A chat adapter that answers every call and records the key it was handed.
+    /// A chat and embedding adapter that answers every call (after `delay`, when set) and
+    /// records the key it was handed.
     struct Recording {
         id: String,
         calls: Arc<AtomicUsize>,
         keys: Arc<Mutex<Vec<Option<String>>>>,
+        delay: Option<std::time::Duration>,
+    }
+
+    impl Recording {
+        async fn record(&self, cfg: &RouterConfig) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.keys.lock().unwrap().push(cfg.api_key.clone());
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
+        }
     }
 
     impl Model for Recording {
@@ -470,13 +489,36 @@ pub(crate) mod tests {
             cfg: &RouterConfig,
             _req: &gateway::types::io::ChatRequest,
         ) -> Result<gateway::types::io::ChatResponse, GatewayError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.keys.lock().unwrap().push(cfg.api_key.clone());
+            self.record(cfg).await;
             Ok(gateway::types::io::ChatResponse {
                 content: Some("ok".into()),
                 ..Default::default()
             })
         }
+    }
+
+    #[async_trait::async_trait]
+    impl EmbedModel for Recording {
+        async fn embed(
+            &self,
+            cfg: &RouterConfig,
+            req: &gateway::types::io::EmbedRequest,
+        ) -> Result<gateway::types::io::EmbedResponse, GatewayError> {
+            self.record(cfg).await;
+            Ok(gateway::types::io::EmbedResponse {
+                embeddings: vec![vec![0.0; crate::rag::EMBED_DIM]; req.texts.len()],
+                ..Default::default()
+            })
+        }
+    }
+
+    /// How [`engine_with_options`] builds its adapters and prices its models.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct EngineOptions {
+        /// A flat per-request price on every model; unpriced when `None`.
+        pub per_request_usd: Option<f64>,
+        /// How long every adapter takes to answer.
+        pub delay: Option<std::time::Duration>,
     }
 
     pub(crate) type Seen = (Arc<AtomicUsize>, Arc<Mutex<Vec<Option<String>>>>);
@@ -489,7 +531,27 @@ pub(crate) mod tests {
         chain: &[&str],
         allowance: &OperatorKeyAllowance,
     ) -> (Gateway, TenantRouterPolicy, HashMap<&'static str, Seen>) {
+        engine_with_options(chain, allowance, EngineOptions::default()).await
+    }
+
+    /// [`engine`], with its models priced and its adapters slowed as `options` says.
+    pub(crate) async fn engine_with_options(
+        chain: &[&str],
+        allowance: &OperatorKeyAllowance,
+        options: EngineOptions,
+    ) -> (Gateway, TenantRouterPolicy, HashMap<&'static str, Seen>) {
         let mut config = config(chain);
+        if let Some(fee) = options.per_request_usd {
+            for model in config.models.values_mut() {
+                model.pricing = Some(gateway::types::config::ModelPricing {
+                    input_per_1k: 0.0,
+                    output_per_1k: 0.0,
+                    per_request: Some(fee),
+                    cached_input_per_1k: None,
+                    cache_write_per_1k: None,
+                });
+            }
+        }
         let policy = apply_operator_allowance(&mut config, allowance);
         let env = router_env_map(&config);
         let registry = AdapterRegistry::new();
@@ -497,13 +559,14 @@ pub(crate) mod tests {
         for r in [CLOUD, OTHER, LOCAL] {
             let calls = Arc::new(AtomicUsize::new(0));
             let keys = Arc::new(Mutex::new(Vec::new()));
-            registry
-                .register_chat(Arc::new(Recording {
-                    id: r.to_string(),
-                    calls: calls.clone(),
-                    keys: keys.clone(),
-                }))
-                .await;
+            let adapter = Arc::new(Recording {
+                id: r.to_string(),
+                calls: calls.clone(),
+                keys: keys.clone(),
+                delay: options.delay,
+            });
+            registry.register_chat(adapter.clone()).await;
+            registry.register_embed(adapter).await;
             seen.insert(r, (calls, keys));
         }
         let gw = Gateway::new(

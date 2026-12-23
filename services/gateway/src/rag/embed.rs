@@ -164,6 +164,37 @@ impl Embedder for EngineEmbedder {
 mod tests {
     use super::*;
 
+    /// RAG embeddings carry no tenant to charge a platform allowance to, so they are never
+    /// served on the operator's provider keys: an embedding chain that starts on a router the
+    /// operator allows walks on to a router that needs no key.
+    #[tokio::test]
+    async fn embeddings_are_never_served_on_operator_keys() {
+        use crate::keys::tests::{calls, engine, CLOUD, LOCAL};
+        let (gw, policy, seen) =
+            engine(&[CLOUD, LOCAL], &crate::keys::OperatorKeyAllowance::All).await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://postgres:postgres@127.0.0.1:1/postgres")
+            .expect("a lazy pool never connects up front");
+        let state = crate::state::test_state(
+            pool,
+            Arc::new(gw),
+            policy,
+            crate::state::TenantKeyCache::new(None),
+            true,
+        );
+
+        let rows = state
+            .ingestor
+            .embedder
+            .embed(&["hello".to_string()])
+            .await
+            .expect("served on the keyless router");
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(calls(&seen, CLOUD), 0, "no embedding on the operator's key");
+        assert_eq!(calls(&seen, LOCAL), 1);
+    }
+
     #[tokio::test]
     async fn stub_is_1024_deterministic_normalized() {
         let e = StubEmbedder;

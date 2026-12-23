@@ -1030,7 +1030,7 @@ begin
   -- (d) resolution lateral (the store.rs write-resolution): a real seeded pair resolves; a bogus one misses.
   select ep.id into resolved from (select 1) o left join lateral (
     select me.id from catalog.model_endpoints me join catalog.routers r on r.id=me.router_id
-     where r.name='anthropic' and me.router_model_id='claude-3-5-sonnet-20241022' and me.is_active
+     where r.name='anthropic' and me.router_model_id='claude-sonnet-4-5-20250929' and me.is_active
      order by me.is_default desc, me.priority asc limit 1) ep on true;
   if resolved is null then raise exception 'FAIL: LN-3b resolution found no seeded anthropic endpoint (catalog api_model_id mapping absent)'; end if;
   select ep.id into miss from (select 1) o left join lateral (

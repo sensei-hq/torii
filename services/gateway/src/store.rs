@@ -85,7 +85,7 @@ mod tests {
         let (exp_ep, exp_model, exp_router): (Uuid, Uuid, Uuid) = sqlx::query_as(
             "select me.id, me.model_id, me.router_id from catalog.model_endpoints me \
              join catalog.routers r on r.id=me.router_id \
-             where r.name='anthropic' and me.router_model_id='claude-3-5-sonnet-20241022' and me.is_active \
+             where r.name='anthropic' and me.router_model_id='claude-sonnet-4-5-20250929' and me.is_active \
              order by me.is_default desc, me.priority asc limit 1",
         )
         .fetch_one(&pool)
@@ -93,7 +93,7 @@ mod tests {
         .expect("a seeded anthropic endpoint");
 
         // (1) resolvable → FK ids populated to that endpoint.
-        let hit = call("anthropic", "claude", Some("claude-3-5-sonnet-20241022"));
+        let hit = call("anthropic", "claude", Some("claude-sonnet-4-5-20250929"));
         store.insert_inference_call(&hit).await.expect("insert hit");
         let (ep, m, r): (Option<Uuid>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
             "select endpoint_id, model_id, router_id from metering.inference_calls where tenant_id=$1 and id=$2",
@@ -152,7 +152,7 @@ mod tests {
         );
 
         // §D LN-4: cost_estimated snapshots the gateway's pre-call estimate alongside actual cost_usd.
-        let mut est = call("anthropic", "claude", Some("claude-3-5-sonnet-20241022"));
+        let mut est = call("anthropic", "claude", Some("claude-sonnet-4-5-20250929"));
         est.cost_estimated = Some(0.042);
         store
             .insert_inference_call(&est)

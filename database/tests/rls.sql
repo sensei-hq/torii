@@ -132,14 +132,18 @@ begin
   from pg_class c
   join pg_namespace n on n.oid = c.relnamespace
   where c.relkind in ('v', 'm')
-    and n.nspname in ('core', 'public', 'audit', 'device', 'catalog', 'keyvault', 'governance', 'metering',
-                      'registry', 'runs', 'config', 'content')
+    -- every schema except Postgres' own and the Supabase-managed ones, so a new app schema is covered
+    and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'extensions', 'auth', 'storage',
+                          'realtime', '_realtime', 'vault', 'graphql', 'graphql_public', 'net', 'pgsodium',
+                          'pgsodium_masks', 'supabase_functions', 'supabase_migrations', 'cron', 'pgbouncer',
+                          '_analytics')
+    and n.nspname not like 'pg\_%'
     and not (c.relkind = 'v' and coalesce(c.reloptions, '{}') @> array['security_invoker=true'])
     and (has_table_privilege('anon', c.oid, 'select')
          or has_table_privilege('authenticated', c.oid, 'select'));
 
   if bad is not null then
-    raise exception 'owner-rights view privileges FAILED — selectable by API roles: %', bad;
+    raise exception 'view privileges FAILED: %', bad;
   end if;
   raise notice 'owner-rights view privileges OK';
 end $$;
@@ -166,7 +170,7 @@ begin;
     begin
       if exists (select 1 from public.effective_chain_models
                   where tenant_id = '99999999-9999-9999-9999-999999999999') then
-        raise exception 'FAIL effective_chain_models: authenticated tenant-A user reads tenant B''s chains';
+        raise exception 'FAIL effective_chain_models: tenant scoping (authenticated)';
       end if;
     exception when insufficient_privilege then null;
     end;
@@ -178,7 +182,7 @@ begin;
   begin
     begin
       if exists (select 1 from public.effective_chain_models) then
-        raise exception 'FAIL effective_chain_models: anon reads tenant chains';
+        raise exception 'FAIL effective_chain_models: tenant scoping (anon)';
       end if;
     exception when insufficient_privilege then null;
     end;

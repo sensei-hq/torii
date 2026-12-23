@@ -153,10 +153,9 @@ revoke select on catalog.chains_for_tenant from authenticated;
 -- No client reads them; authenticated reads the RLS-covered base tables directly.
 revoke all on catalog.effective_tier_models   from anon, authenticated, public;
 revoke all on catalog.endpoint_lockout_active from anon, authenticated, public;
--- public.effective_chain_models resolves every tenant's chains (platform inheritance needs the
--- platform tenant's rows, so it cannot be security_invoker). Supabase's default privileges on
--- `public` grant new views to anon/authenticated; revoke them. Its only reader is the security
--- definer metering.cloud_equiv, which runs as the owner and is unaffected.
+-- public.effective_chain_models is service-side only, like the catalog views above (platform
+-- inheritance needs the platform tenant's rows, so it is not security_invoker). Its only reader is
+-- the security definer metering.cloud_equiv, which runs as the owner and is unaffected.
 revoke all on public.effective_chain_models from anon, authenticated, public;
 -- governance LOOKUPS moved config→governance (§D Phase 4: features/modules). Grant them EXPLICITLY
 -- (not a blanket `grant on all tables in schema governance`) so the gateway-internal shield

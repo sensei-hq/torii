@@ -434,3 +434,87 @@ end $$;
   drop extension dblink;
 \endif
 \echo 'BUDGET PERIOD CONCURRENCY TEST PASSED'
+
+\echo '== C3 period rollover: a commit and a reserve on one path never deadlock when only part of it is due =='
+-- Node A (lower id, monthly, mid-period) is the parent of node B (higher id, daily, period ended).
+-- A reserve takes the path locks in id order, so it can hold A while it waits on B; a commit over
+-- the same path must take the path locks in the same order, so the two queue instead of deadlocking, and
+-- the commit's spend and the hold's settlement are both recorded. Fixtures are committed so both
+-- sessions see them (removed before and after, as above).
+select not exists (select 1 from pg_extension where extname = 'dblink') as made_dblink \gset
+create extension if not exists dblink with schema extensions;
+\set cleanup 'set session_replication_role = replica; delete from audit.audit_events where target_id in (''b0d0e000-0000-0000-0000-000000000161'',''b0d0e000-0000-0000-0000-000000000162''); delete from governance.node_periods where node_id in (''b0d0e000-0000-0000-0000-000000000161'',''b0d0e000-0000-0000-0000-000000000162''); delete from public.budget_holds where budget_node_id = ''b0d0e000-0000-0000-0000-000000000162''; delete from governance.nodes where id in (''b0d0e000-0000-0000-0000-000000000161'',''b0d0e000-0000-0000-0000-000000000162''); delete from core.org_units where id in (''b0d0e000-0000-0000-0000-000000000162'',''b0d0e000-0000-0000-0000-000000000161''); set session_replication_role = origin;'
+:cleanup
+insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000161',(select id from core.org_units where tenant_id='00000000-0000-0000-0000-000000000000' and parent_id is null),1,'OrderOrg',false,'t'),
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000162','b0d0e000-0000-0000-0000-000000000161',3,'OrderUser',true,'t');
+insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,period,enforcement,spent_amount,period_started_at,modified_by) values
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000161','b0d0e000-0000-0000-0000-000000000161',10,'monthly','hard',0,now() - interval '1 day','t'),
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000162','b0d0e000-0000-0000-0000-000000000162',10,'daily','hard',0,now() - interval '1 hour','t');
+select public.budget_reserve('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000162',1.25) is not null as reserved \gset
+-- only B's period has ended by the time the hold is committed.
+update governance.nodes set period_started_at = now() - interval '1 day 1 minute' where id = 'b0d0e000-0000-0000-0000-000000000162';
+do $$
+declare
+  a      constant uuid := 'b0d0e000-0000-0000-0000-000000000161';
+  b      constant uuid := 'b0d0e000-0000-0000-0000-000000000162';
+  hold   constant uuid := (select id from public.budget_holds where budget_node_id = 'b0d0e000-0000-0000-0000-000000000162' and status = 'active');
+  conn   constant text := format('dbname=%s user=%s', current_database(), current_user);
+  r_err  text;
+  c_err  text;
+begin
+  perform extensions.dblink_connect('order_r', conn);
+  perform extensions.dblink_connect('order_c', conn);
+
+  -- R is a reserve part-way through its id-ordered path lock: it holds every node on the path
+  -- below B (A among them) and has not reached B yet.
+  perform * from extensions.dblink('order_r', 'begin') as x(s text);
+  perform * from extensions.dblink('order_r', format(
+    'select 1::text from governance.nodes where id = any(%L::uuid[]) and id < %L order by id for update',
+    (select path_node_ids from public.budget_holds where id = hold), b)) as x(s text);
+  -- C commits the hold over the same path and has to wait for R.
+  perform extensions.dblink_send_query('order_c', format(
+    'select public.budget_commit(''00000000-0000-0000-0000-000000000000'',%L,0.5)::text', hold));
+  perform pg_sleep(0.3);
+  if extensions.dblink_is_busy('order_c') = 0 then
+    raise exception 'FAIL: a commit did not wait for a path lock held by a reserve'; end if;
+  -- R goes on to B. Holding B while waiting on A would deadlock C against R here.
+  perform extensions.dblink_send_query('order_r', format(
+    'select public.budget_reserve(''00000000-0000-0000-0000-000000000000'',%L,0.1)::text', b));
+  perform * from extensions.dblink_get_result('order_r', false) as x(h text);
+  r_err := extensions.dblink_error_message('order_r');
+  perform * from extensions.dblink_get_result('order_r', false) as x(h text);
+  perform * from extensions.dblink('order_r', 'commit') as x(s text);
+  perform * from extensions.dblink_get_result('order_c', false) as x(h text);
+  c_err := extensions.dblink_error_message('order_c');
+  perform * from extensions.dblink_get_result('order_c', false) as x(h text);
+  perform extensions.dblink_disconnect('order_r');
+  perform extensions.dblink_disconnect('order_c');
+
+  if r_err <> 'OK' or c_err <> 'OK' then
+    raise exception 'FAIL: a commit and a reserve on one path did not both complete (reserve: %, commit: %)',
+      r_err, c_err; end if;
+  if (select status from public.budget_holds where id = hold) <> 'committed' then
+    raise exception 'FAIL: the hold was not settled (status %)',
+      (select status from public.budget_holds where id = hold); end if;
+  if (select spent_amount from governance.nodes where id = a) <> 0.5
+     or (select spent_amount from governance.nodes where id = b) <> 0.5 then
+    raise exception 'FAIL: committed spend was not recorded on the path (A %, B %)',
+      (select spent_amount from governance.nodes where id = a),
+      (select spent_amount from governance.nodes where id = b); end if;
+  if (select reserved_amount from governance.nodes where id = a) <> 0.1
+     or (select reserved_amount from governance.nodes where id = b) <> 0.1 then
+    raise exception 'FAIL: reservations drifted (A %, B %)',
+      (select reserved_amount from governance.nodes where id = a),
+      (select reserved_amount from governance.nodes where id = b); end if;
+  if (select count(*) from governance.node_periods where node_id = b) <> 1
+     or exists (select 1 from governance.node_periods where node_id = a) then
+    raise exception 'FAIL: the wrong periods were closed'; end if;
+
+  raise notice 'C3 commit and reserve on a partly-due path: same lock order, no deadlock ✓';
+end $$;
+:cleanup
+\if :made_dblink
+  drop extension dblink;
+\endif
+\echo 'BUDGET PERIOD LOCK ORDER TEST PASSED'

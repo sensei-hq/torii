@@ -7,8 +7,15 @@
 //!   is the org's own budget: its owner raises it in Budgets to the spend they intend.
 //! - its **platform allowance** ([`TRIAL_ALLOWANCE_VAR`], `governance.platform_allowances`): what
 //!   it may spend on the operator's provider keys. Only the operator changes it.
+//!
+//! A call that may be served on an operator key [`reserve`]s its worst-case estimate against the
+//! allowance first; when the allowance cannot cover it, those routers are excluded from the
+//! call. After the call the hold is [`settle`]d with what the operator key actually served.
 
 use std::fmt;
+
+use sqlx::PgPool;
+use uuid::Uuid;
 
 /// Operator setting: the hard cap, in USD, on a new self-serve org's root budget. Unset: 0.
 pub const NEW_ORG_ROOT_CAP_VAR: &str = "TORII_NEW_ORG_ROOT_CAP_USD";
@@ -76,6 +83,46 @@ fn parse_usd(var: &str, raw: Option<&str>) -> Result<f64, String> {
             "{var}={raw:?} is not a finite, non-negative USD amount"
         )),
     }
+}
+
+/// Reserve `amount` of `tenant`'s platform allowance for one call that may be served on an
+/// operator key. One conditional UPDATE, so concurrent calls cannot reserve past the allowance.
+/// `false` when the remaining allowance does not cover it — or the tenant has no allowance row,
+/// which reads as $0.
+pub async fn reserve(pool: &PgPool, tenant: Uuid, amount: f64) -> Result<bool, sqlx::Error> {
+    let reserved = sqlx::query(
+        "update governance.platform_allowances \
+            set reserved_amount = reserved_amount + $2::numeric \
+          where tenant_id = $1 and amount - spent_amount - reserved_amount >= $2::numeric",
+    )
+    .bind(tenant)
+    .bind(amount)
+    .execute(pool)
+    .await?;
+    Ok(reserved.rows_affected() == 1)
+}
+
+/// Settle a [`reserve`]d hold: release `reserved` and record `spent`, the cost the operator's key
+/// actually served (0 when the call was served on the tenant's own credential, a keyless
+/// router, or failed).
+pub async fn settle(
+    pool: &PgPool,
+    tenant: Uuid,
+    reserved: f64,
+    spent: f64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update governance.platform_allowances \
+            set reserved_amount = greatest(reserved_amount - $2::numeric, 0), \
+                spent_amount = spent_amount + $3::numeric \
+          where tenant_id = $1",
+    )
+    .bind(tenant)
+    .bind(reserved)
+    .bind(spent)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

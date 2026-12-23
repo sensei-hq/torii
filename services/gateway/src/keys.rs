@@ -27,6 +27,11 @@
 //!
 //! Routers that need no key (`api_key_env` unset, e.g. a local runtime) stay eligible for
 //! every tenant.
+//!
+//! On a router the allowance covers, an operator key serves a tenant only within the tenant's
+//! platform allowance (`crate::allowance`): [`TenantRouterPolicy::operator_routers`] names the
+//! routers a request would reach on an operator key, and the caller reserves against the
+//! allowance or excludes them ([`TenantRouterPolicy::exclude`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -114,6 +119,9 @@ impl fmt::Display for OperatorKeyAllowance {
 pub struct TenantRouterPolicy {
     /// Key-requiring routers the operator allowance does not cover.
     requires_tenant_credential: BTreeSet<String>,
+    /// Key-requiring routers the operator allowance covers: a tenant without a credential of
+    /// its own reaches them on the operator's key.
+    operator_served: BTreeSet<String>,
     /// Every key-requiring router (allowed or not) — the boot summary's denominator.
     key_requiring: usize,
 }
@@ -130,13 +138,21 @@ impl TenantRouterPolicy {
     /// to the request's `routing.ignore` list, so the engine never selects it. A request with
     /// nothing to exclude is left untouched. Returns whether any router was excluded.
     pub fn restrict(&self, ireq: &mut InferenceRequest) -> bool {
-        let excluded: Vec<String> = self
-            .requires_tenant_credential
-            .iter()
-            .filter(|router| !ireq.credentials.contains_key(router.as_str()))
-            .cloned()
-            .collect();
-        if excluded.is_empty() {
+        let excluded = without_credential(&self.requires_tenant_credential, ireq);
+        Self::exclude(ireq, &excluded)
+    }
+
+    /// The routers `ireq` would reach on the operator's key: those the allowance covers that
+    /// the request carries no tenant credential for. Empty when every call it can make is on
+    /// the tenant's own credential or a keyless router.
+    pub fn operator_routers(&self, ireq: &InferenceRequest) -> Vec<String> {
+        without_credential(&self.operator_served, ireq)
+    }
+
+    /// Add `routers` to the request's `routing.ignore` list, so the engine never selects them.
+    /// Returns whether there was anything to exclude.
+    pub fn exclude(ireq: &mut InferenceRequest, routers: &[String]) -> bool {
+        if routers.is_empty() {
             return false;
         }
         let ignore = ireq
@@ -144,13 +160,22 @@ impl TenantRouterPolicy {
             .get_or_insert_with(RoutingPreferences::default)
             .ignore
             .get_or_insert_with(Default::default);
-        for router in excluded {
-            if !ignore.routers.contains(&router) {
-                ignore.routers.push(router);
+        for router in routers {
+            if !ignore.routers.contains(router) {
+                ignore.routers.push(router.clone());
             }
         }
         true
     }
+}
+
+/// The routers in `routers` that `ireq` carries no tenant credential for.
+fn without_credential(routers: &BTreeSet<String>, ireq: &InferenceRequest) -> Vec<String> {
+    routers
+        .iter()
+        .filter(|router| !ireq.credentials.contains_key(router.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Apply the operator-key allowance to the loaded config, before the engine is built from it.
@@ -168,7 +193,9 @@ pub fn apply_operator_allowance(
             continue;
         }
         policy.key_requiring += 1;
-        if !allowance.allows(id) {
+        if allowance.allows(id) {
+            policy.operator_served.insert(id.clone());
+        } else {
             router.api_key_env = None;
             policy.requires_tenant_credential.insert(id.clone());
         }

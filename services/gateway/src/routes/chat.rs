@@ -377,8 +377,72 @@ pub(crate) async fn inject_tenant_credentials(
     };
     TenantCredentials {
         excluded: state.router_policy.restrict(ireq),
+        allowance_exhausted: false,
         lookup,
     }
+}
+
+/// Run a tenant's call, holding the operator's keys to the tenant's platform allowance
+/// (DECISIONS §12 (c)). When the request could reach a router on an operator key, its
+/// worst-case `estimate` is reserved against the allowance first; if the allowance cannot cover
+/// it (or cannot be read), those routers are excluded and `creds` records why, so a refusal
+/// names the remedy. The hold is settled with the cost the operator key actually served.
+/// Every tenant call path runs through here, after [`inject_tenant_credentials`].
+pub(crate) async fn execute_tenant_call(
+    state: &SharedState,
+    tenant: Uuid,
+    ireq: &mut InferenceRequest,
+    creds: &mut TenantCredentials,
+    estimate: f64,
+) -> Result<InferenceResponse, gateway::types::error::GatewayError> {
+    let operator_routers = state.router_policy.operator_routers(ireq);
+    let mut hold = None;
+    if !operator_routers.is_empty() {
+        match crate::allowance::reserve(&state.pool, tenant, estimate).await {
+            Ok(true) => hold = Some(estimate),
+            Ok(false) => {
+                crate::keys::TenantRouterPolicy::exclude(ireq, &operator_routers);
+                creds.excluded = true;
+                creds.allowance_exhausted = true;
+            }
+            Err(e) => {
+                tracing::error!(
+                    ?e,
+                    "chat: platform allowance reserve failed; operator keys withheld"
+                );
+                crate::keys::TenantRouterPolicy::exclude(ireq, &operator_routers);
+                creds.excluded = true;
+            }
+        }
+    }
+    let result = crate::keys::execute_for_tenant(&state.gateway, ireq).await;
+    if let Some(reserved) = hold {
+        let spent = result
+            .as_ref()
+            .map(|resp| operator_spend(resp, &operator_routers))
+            .unwrap_or(0.0);
+        if let Err(e) = crate::allowance::settle(&state.pool, tenant, reserved, spent).await {
+            tracing::error!(?e, "chat: platform allowance settle failed");
+        }
+    }
+    result
+}
+
+/// The cost of `resp` when an operator key served it: its serving attempt ran on the operator's
+/// credential on one of `operator_routers`. 0 otherwise.
+fn operator_spend(resp: &InferenceResponse, operator_routers: &[String]) -> f64 {
+    let served_on_operator_key = resp.attempts.last().is_some_and(|a| {
+        a.credential_source == Some(gateway::types::credential::CredentialSource::Operator)
+            && operator_routers.contains(&a.adapter)
+    });
+    if !served_on_operator_key {
+        return 0.0;
+    }
+    resp.actual_cost
+        .as_ref()
+        .map(|c| c.total_cost)
+        .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
+        .unwrap_or(0.0)
 }
 
 /// What resolving a tenant's credentials found for one request — the context [`engine_error`]
@@ -387,6 +451,9 @@ pub(crate) async fn inject_tenant_credentials(
 pub(crate) struct TenantCredentials {
     /// Whether the operator-key policy excluded any router from the request.
     pub excluded: bool,
+    /// Whether routers were excluded because the tenant's platform allowance could not cover
+    /// the call on an operator key ([`execute_tenant_call`]).
+    pub allowance_exhausted: bool,
     /// Whether the tenant's own credentials could be read.
     pub lookup: CredentialLookup,
 }
@@ -522,6 +589,17 @@ pub(crate) fn engine_error(
     creds: &TenantCredentials,
 ) -> (StatusCode, String) {
     if crate::keys::is_provider_not_connected(e, creds.excluded) {
+        if creds.allowance_exhausted {
+            return (
+                StatusCode::FORBIDDEN,
+                serde_json::json!({
+                    "error": "This workspace's platform allowance is used up. Connect a provider \
+                              (your own API key) in Connections, then retry.",
+                    "code": "platform_allowance_exhausted",
+                })
+                .to_string(),
+            );
+        }
         if creds.lookup != CredentialLookup::Resolved {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -567,7 +645,7 @@ pub async fn post_chat(
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
-    let creds = inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
+    let mut creds = inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
     let max_tokens = req.max_tokens.unwrap_or(1024);
     let input_est = estimate_input_tokens(&req);
 
@@ -580,7 +658,8 @@ pub async fn post_chat(
     let (tenant, node, hold) = reserve_budget(&state, &claims, input_est, max_tokens).await?;
 
     let start = Instant::now();
-    let exec = crate::keys::execute_for_tenant(&state.gateway, &ireq).await;
+    let estimate = crate::budgets::estimate(input_est, max_tokens);
+    let exec = execute_tenant_call(&state, tenant, &mut ireq, &mut creds, estimate).await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
     let resp = match exec {
@@ -802,7 +881,7 @@ pub async fn post_chat_stream(
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
-    let creds = inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
+    let mut creds = inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
     let max_tokens = req.max_tokens.unwrap_or(1024);
     let input_est = estimate_input_tokens(&req);
 
@@ -825,7 +904,8 @@ pub async fn post_chat_stream(
 
     tokio::spawn(async move {
         let start = Instant::now();
-        match crate::keys::execute_for_tenant(&state.gateway, &ireq).await {
+        let estimate = crate::budgets::estimate(input_est, max_tokens);
+        match execute_tenant_call(&state, tenant, &mut ireq, &mut creds, estimate).await {
             Ok(resp) => {
                 // C4 governance: redact the model's OUTPUT before it streams to the client
                 // (parity with post_chat), honoring the workspace masking posture.
@@ -1190,7 +1270,7 @@ impl ModelTurn for GatewayModelTurn<'_> {
             project_id: None,
             credential_policy: Default::default(),
         };
-        let creds = inject_tenant_credentials(self.state, Some(self.tenant), &mut ireq).await;
+        let mut creds = inject_tenant_credentials(self.state, Some(self.tenant), &mut ireq).await;
 
         // Per-turn budget reserve (D6: one metered call per turn).
         let (_t, node, hold) = reserve_budget(self.state, self.claims, input_est, self.max_tokens)
@@ -1198,7 +1278,9 @@ impl ModelTurn for GatewayModelTurn<'_> {
             .map_err(|(code, msg)| tools::ToolError::Transport(format!("budget {code}: {msg}")))?;
 
         let start = Instant::now();
-        let exec = crate::keys::execute_for_tenant(&self.state.gateway, &ireq).await;
+        let estimate = crate::budgets::estimate(input_est, self.max_tokens);
+        let exec =
+            execute_tenant_call(self.state, self.tenant, &mut ireq, &mut creds, estimate).await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let resp = match exec {
             Ok(r) => r,

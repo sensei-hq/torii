@@ -38,8 +38,8 @@ use crate::{
     rag::retrieve::{RetrieveQuery, ScoredChunk},
     routes::{
         chat::{
-            auto_fallback_enabled, build_trace, engine_error, inject_tenant_credentials,
-            masking_enabled, reserve_budget,
+            auto_fallback_enabled, build_trace, engine_error, execute_tenant_call,
+            inject_tenant_credentials, masking_enabled, reserve_budget,
         },
         rpc::authorize,
     },
@@ -278,7 +278,7 @@ pub async fn ask(
         project_id: None,
         credential_policy: Default::default(),
     };
-    let creds = inject_tenant_credentials(&state, Some(tenant), &mut ireq).await;
+    let mut creds = inject_tenant_credentials(&state, Some(tenant), &mut ireq).await;
 
     // 3. Budget reserve → generate → commit (fail-closed reserve; release on error).
     let (_t, node, hold) = match reserve_budget(&state, &claims, input_est, max_tokens).await {
@@ -286,7 +286,8 @@ pub async fn ask(
         Err((code, msg)) => return (code, msg).into_response(),
     };
     let start = Instant::now();
-    let exec = crate::keys::execute_for_tenant(&state.gateway, &ireq).await;
+    let estimate = crate::budgets::estimate(input_est, max_tokens);
+    let exec = execute_tenant_call(&state, tenant, &mut ireq, &mut creds, estimate).await;
     let duration_ms = start.elapsed().as_millis() as u64;
     let resp = match exec {
         Ok(r) => r,

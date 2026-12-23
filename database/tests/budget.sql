@@ -518,3 +518,87 @@ end $$;
   drop extension dblink;
 \endif
 \echo 'BUDGET PERIOD LOCK ORDER TEST PASSED'
+
+\echo '== C3 period rollover: racing rollovers and commits close a period once and keep every dollar =='
+-- Two sessions start the new period on the same due node at once — directly, then through two
+-- commits: the second waits for the first, then finds the period already started. Exactly one
+-- closed period and one budget.period_reset row result, and archived + current spend is every
+-- dollar committed. Fixtures are committed so both sessions see them (removed before and after).
+select not exists (select 1 from pg_extension where extname = 'dblink') as made_dblink \gset
+create extension if not exists dblink with schema extensions;
+\set cleanup 'set session_replication_role = replica; delete from audit.audit_events where target_id in (''b0d0e000-0000-0000-0000-000000000171'',''b0d0e000-0000-0000-0000-000000000172''); delete from governance.node_periods where node_id in (''b0d0e000-0000-0000-0000-000000000171'',''b0d0e000-0000-0000-0000-000000000172''); delete from public.budget_holds where budget_node_id = ''b0d0e000-0000-0000-0000-000000000172''; delete from governance.nodes where id in (''b0d0e000-0000-0000-0000-000000000171'',''b0d0e000-0000-0000-0000-000000000172''); delete from core.org_units where id in (''b0d0e000-0000-0000-0000-000000000172'',''b0d0e000-0000-0000-0000-000000000171''); set session_replication_role = origin;'
+:cleanup
+insert into core.org_units(tenant_id,id,parent_id,level,name,is_personal,modified_by) values
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000171',(select id from core.org_units where tenant_id='00000000-0000-0000-0000-000000000000' and parent_id is null),1,'RollOrg',false,'t'),
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000172','b0d0e000-0000-0000-0000-000000000171',3,'RollUser',true,'t');
+insert into governance.nodes(tenant_id,id,org_unit_id,cap_amount,period,enforcement,spent_amount,period_started_at,modified_by) values
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000171','b0d0e000-0000-0000-0000-000000000171',10,'daily','hard',0.4,now() - interval '1 day 1 minute','t'),
+  ('00000000-0000-0000-0000-000000000000','b0d0e000-0000-0000-0000-000000000172','b0d0e000-0000-0000-0000-000000000172',null,'monthly','hard',0,now() - interval '1 hour','t');
+do $$
+declare
+  org    constant uuid := 'b0d0e000-0000-0000-0000-000000000171';
+  conn   constant text := format('dbname=%s user=%s', current_database(), current_user);
+  roll   constant text := 'select governance.roll_budget_periods(''00000000-0000-0000-0000-000000000000'',array[''b0d0e000-0000-0000-0000-000000000171''::uuid])::text';
+  commit_sql constant text := 'select public.budget_commit(''00000000-0000-0000-0000-000000000000'',%L,%s)::text';
+  rolled text;
+  h1     uuid;
+  h2     uuid;
+begin
+  perform extensions.dblink_connect('roll_x', conn);
+  perform extensions.dblink_connect('roll_y', conn);
+
+  -- 1. two rollovers of the same due node.
+  perform * from extensions.dblink('roll_x', 'begin') as x(s text);
+  perform * from extensions.dblink('roll_x', roll) as x(n text);
+  perform extensions.dblink_send_query('roll_y', roll);
+  perform pg_sleep(0.3);
+  if extensions.dblink_is_busy('roll_y') = 0 then
+    raise exception 'FAIL: a concurrent rollover did not wait for the node lock'; end if;
+  perform * from extensions.dblink('roll_x', 'commit') as x(s text);
+  select n into rolled from extensions.dblink_get_result('roll_y') as x(n text);
+  perform * from extensions.dblink_get_result('roll_y') as x(n text);
+  if rolled <> '0'
+     or (select count(*) from governance.node_periods where node_id = org) <> 1
+     or (select count(*) from audit.audit_events where action = 'budget.period_reset' and target_id = org) <> 1
+     or (select spent_amount from governance.node_periods where node_id = org) <> 0.4
+     or (select spent_amount from governance.nodes where id = org) <> 0 then
+    raise exception 'FAIL: concurrent rollovers closed the period more than once (second rolled %, periods %, archived %)',
+      rolled, (select count(*) from governance.node_periods where node_id = org),
+      (select sum(spent_amount) from governance.node_periods where node_id = org); end if;
+
+  -- 2. two commits racing across the next boundary.
+  -- (holds are taken in a session of their own: this block's transaction must not hold path locks)
+  select h::uuid into h1 from extensions.dblink('roll_y', 'select public.budget_reserve(''00000000-0000-0000-0000-000000000000'',''b0d0e000-0000-0000-0000-000000000172'',1)::text') as x(h text);
+  select h::uuid into h2 from extensions.dblink('roll_y', 'select public.budget_reserve(''00000000-0000-0000-0000-000000000000'',''b0d0e000-0000-0000-0000-000000000172'',1)::text') as x(h text);
+  perform * from extensions.dblink('roll_y', 'update governance.nodes set spent_amount = 0.6, period_started_at = now() - interval ''1 day 30 seconds'' where id = ''b0d0e000-0000-0000-0000-000000000171''') as x(s text);
+  perform * from extensions.dblink('roll_x', 'begin') as x(s text);
+  perform * from extensions.dblink('roll_x', format(commit_sql, h1, '0.3')) as x(r text);
+  perform extensions.dblink_send_query('roll_y', format(commit_sql, h2, '0.2'));
+  perform pg_sleep(0.3);
+  if extensions.dblink_is_busy('roll_y') = 0 then
+    raise exception 'FAIL: a concurrent commit did not wait for the path lock'; end if;
+  perform * from extensions.dblink('roll_x', 'commit') as x(s text);
+  perform * from extensions.dblink_get_result('roll_y') as x(r text);
+  perform * from extensions.dblink_get_result('roll_y') as x(r text);
+
+  perform extensions.dblink_disconnect('roll_x');
+  perform extensions.dblink_disconnect('roll_y');
+
+  if (select count(*) from governance.node_periods where node_id = org) <> 2
+     or (select count(*) from audit.audit_events where action = 'budget.period_reset' and target_id = org) <> 2 then
+    raise exception 'FAIL: racing commits closed the period more than once'; end if;
+  if (select sum(spent_amount) from governance.node_periods where node_id = org) <> 1.0
+     or (select spent_amount from governance.nodes where id = org) <> 0.5
+     or (select reserved_amount from governance.nodes where id = org) <> 0 then
+    raise exception 'FAIL: racing commits lost or double-counted spend (archived %, current %, reserved %)',
+      (select sum(spent_amount) from governance.node_periods where node_id = org),
+      (select spent_amount from governance.nodes where id = org),
+      (select reserved_amount from governance.nodes where id = org); end if;
+
+  raise notice 'C3 racing rollovers and commits: one closed period, every dollar kept ✓';
+end $$;
+:cleanup
+\if :made_dblink
+  drop extension dblink;
+\endif
+\echo 'BUDGET PERIOD ROLLOVER RACE TEST PASSED'

@@ -474,6 +474,33 @@ pub(crate) fn metered_cost(resp: &InferenceResponse, held: f64) -> f64 {
     }
 }
 
+/// The refusal for a budgeted call the engine would not start because a candidate it could
+/// take has no pricing: a cost that cannot be known cannot be held against a budget. The
+/// engine skips such a candidate before dispatch when the request carries a budget (its hold);
+/// a priced candidate on the same chain still serves. `None` for every other engine error.
+pub(crate) fn unpriced_refusal(
+    err: &gateway::types::error::GatewayError,
+) -> Option<(StatusCode, String)> {
+    let skipped = match err {
+        gateway::types::error::GatewayError::AllGated { skipped, .. }
+        | gateway::types::error::GatewayError::NoCandidates { skipped, .. } => skipped,
+        _ => return None,
+    };
+    skipped
+        .iter()
+        .any(|s| s.contains("model has no pricing"))
+        .then(|| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({
+                    "error": "model has no pricing: its cost cannot be charged against a budget",
+                    "code": "model_unpriced",
+                })
+                .to_string(),
+            )
+        })
+}
+
 // ---------------------------------------------------------------------------
 // POST /v1/chat
 // ---------------------------------------------------------------------------
@@ -503,6 +530,9 @@ pub async fn post_chat(
     // request-level idempotency (response caching) is deferred; every request performs
     // its own independent cap-gated reserve → no shared-hold budget bypass.
     let (tenant, node, hold) = reserve_budget(&state, &claims, input_est, max_tokens).await?;
+    // The engine admits only a candidate whose priced worst case fits the hold, and none
+    // without pricing (unknown, never free).
+    ireq.budget = Some(hold.amount());
 
     // C3: the call runs with its hold — the actual spend is committed (the surplus released), or
     // the hold released if inference failed — and completes even if this request goes away.
@@ -519,6 +549,9 @@ pub async fn post_chat(
     let resp = match exec {
         Ok(r) => r,
         Err(e) => {
+            if let Some(refusal) = unpriced_refusal(&e) {
+                return Err(refusal);
+            }
             // Don't disclose upstream/provider internals to the client — log server-side.
             tracing::error!("chat: gateway execute error: {}", e);
             return Err((
@@ -740,6 +773,8 @@ pub async fn post_chat_stream(
         Ok(v) => v,
         Err((code, msg)) => return error_response(code, &msg),
     };
+    // As in post_chat: only a priced candidate that fits the hold is admitted.
+    ireq.budget = Some(hold.amount());
 
     // Channel that carries SSE-formatted lines as raw bytes.
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::convert::Infallible>>(32);
@@ -870,6 +905,10 @@ pub async fn post_chat_stream(
             Err(e) => {
                 // inference failed — release the hold (no spend).
                 hold.release().await;
+                if unpriced_refusal(&e).is_some() {
+                    let _ = tx.send(Ok(sse_error("model has no pricing"))).await;
+                    return;
+                }
                 // Don't disclose upstream/provider internals to the client — log server-side.
                 tracing::error!("chat/stream: gateway execute error: {}", e);
                 let _ = tx.send(Ok(sse_error("upstream provider error"))).await;
@@ -1097,6 +1136,7 @@ impl ModelTurn for GatewayModelTurn<'_> {
         let (_t, node, hold) = reserve_budget(self.state, self.claims, input_est, self.max_tokens)
             .await
             .map_err(|(code, msg)| tools::ToolError::Transport(format!("budget {code}: {msg}")))?;
+        ireq.budget = Some(hold.amount());
 
         // The turn runs with its hold: committed or released even if the request goes away.
         let start = Instant::now();

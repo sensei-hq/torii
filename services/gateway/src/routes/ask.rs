@@ -39,7 +39,7 @@ use crate::{
     routes::{
         chat::{
             auto_fallback_enabled, build_trace, inject_tenant_credentials, masking_enabled,
-            metered_cost, reserve_budget,
+            metered_cost, reserve_budget, unpriced_refusal,
         },
         rpc::authorize,
     },
@@ -285,6 +285,8 @@ pub async fn ask(
         Ok(v) => v,
         Err((code, msg)) => return (code, msg).into_response(),
     };
+    // Only a priced candidate whose worst case fits the hold is admitted.
+    ireq.budget = Some(hold.amount());
     // The call runs with its hold: committed or released even if the request goes away.
     let start = Instant::now();
     let gw = std::sync::Arc::clone(&state.gateway);
@@ -298,6 +300,9 @@ pub async fn ask(
     let resp = match exec {
         Ok(r) => r,
         Err(e) => {
+            if let Some(refusal) = unpriced_refusal(&e) {
+                return refusal.into_response();
+            }
             tracing::error!("ask: gateway execute error: {e}");
             return (StatusCode::BAD_GATEWAY, "upstream provider error").into_response();
         }

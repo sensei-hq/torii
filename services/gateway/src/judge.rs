@@ -111,7 +111,8 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
             cacheable: false,
             thinking: None,
         },
-        budget: None,
+        // Only a priced candidate whose worst case fits is admitted: never an unpriced one.
+        budget: Some(worst_case),
         auth: None,
         panel: None,
         consensus: None,

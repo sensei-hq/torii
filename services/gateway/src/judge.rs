@@ -1,7 +1,8 @@
 //! C6 LLM-as-judge (P6). An **opt-in, metered** quality signal: after a chat response
 //! is persisted, if the `quality-judge` feature is enabled for the tenant, a background
-//! task asks a cheap local reasoning model (the `judge` chain → gemma4 via ollama, $0)
-//! to score the response 0..1. The judge is itself inference (C6-a): it reserves +
+//! task asks a model on the operator-configured judge chain (`TORII_JUDGE_CHAIN`, `judge` as
+//! the fallback — the seeded `judge` chain runs hosted models, served on the tenant's BYOK
+//! credentials) to score the response 0..1. The judge is itself inference (C6-a): it reserves +
 //! commits its own budget hold and writes its own `inference_calls` row (`tier='judge'`).
 //! The score is recorded as an `implicit` `judge_score` `quality_signals` row keyed to
 //! the JUDGED call. Ships **default-off**; runs async so it never adds latency to the
@@ -76,21 +77,33 @@ pub struct JudgeRun {
     pub attempts: u8,
 }
 
-/// Check the configured judge chain at boot. Not yet implemented: accepts every chain.
-pub fn check_judge_chain(_name: &str, _chain: Option<&FallbackChainConfig>) -> Result<(), String> {
+/// Check the configured judge chain at boot: it must exist (an active chain with active
+/// members) and be a chat chain. The `Err` is the operator-facing reason.
+pub fn check_judge_chain(name: &str, chain: Option<&FallbackChainConfig>) -> Result<(), String> {
+    let chain = chain.ok_or_else(|| {
+        format!(
+            "judge chain '{name}' is not configured \
+             (no active chain with active members in the catalog)"
+        )
+    })?;
+    if chain.capability != Capability::TextChat {
+        return Err(format!(
+            "judge chain '{name}' is a {:?} chain, not a chat chain",
+            chain.capability
+        ));
+    }
     Ok(())
 }
 
 /// The judge's inference request for one question/answer pair, on `chain`.
-fn judge_request(_chain: &str, question: &str, answer: &str) -> InferenceRequest {
-    // Judge inference on the `judge` chain (local, $0). gemma4 is a REASONING model — it
-    // needs enough output budget to finish its chain-of-thought and emit the final score,
-    // else `content` comes back empty (ollama puts the CoT in `reasoning`).
+fn judge_request(chain: &str, question: &str, answer: &str) -> InferenceRequest {
+    // Enough output budget for a reasoning model (a local gemma4, say) to finish its
+    // chain-of-thought and emit the final score — else `content` comes back empty.
     InferenceRequest {
         capability: Capability::TextChat,
         model: None,
         router: None,
-        chain: Some("judge".to_string()),
+        chain: Some(chain.to_string()),
         payload: Payload::Chat {
             messages: vec![Message::text(
                 MessageRole::User,
@@ -113,12 +126,12 @@ fn judge_request(_chain: &str, question: &str, answer: &str) -> InferenceRequest
         auth: None,
         panel: None,
         consensus: None,
-        // Internal quality scorer on the fixed local `judge` chain — keep it
-        // resilient regardless of the workspace's user-facing fallback policy.
+        // Internal quality scorer on the configured judge chain — keep it resilient
+        // regardless of the workspace's user-facing fallback policy.
         allow_fallback: true,
-        // Local $0 judge uses no BYOK provider credentials.
+        // Set per call by execute_judge from the tenant's BYOK vault.
         credentials: Default::default(),
-        // SP-ROUTE-1: no per-request routing preferences — the `judge` chain's own
+        // SP-ROUTE-1: no per-request routing preferences — the judge chain's own
         // order is the policy. None ⇒ the engine's default strategy.
         routing: None,
         correlation_id: None,
@@ -135,12 +148,20 @@ fn judge_request(_chain: &str, question: &str, answer: &str) -> InferenceRequest
 /// score — small local models occasionally return an empty completion). Pure scoring: NO
 /// budget, NO persistence — the caller owns those. Returns `None` only if the answer was
 /// empty or the judge produced no response at all.
-pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) -> Option<JudgeRun> {
+pub async fn execute_judge(
+    state: &SharedState,
+    tenant: Uuid,
+    question: &str,
+    answer: &str,
+) -> Option<JudgeRun> {
     if answer.trim().is_empty() {
         return None;
     }
 
-    let ireq = judge_request(&state.judge_chain, question, answer);
+    // Served on the tenant's BYOK credentials, like the call being judged: a hosted judge
+    // chain has no platform key to fall back on in production.
+    let mut ireq = judge_request(&state.judge_chain, question, answer);
+    crate::state::apply_tenant_credentials(&state.tenant_keys, tenant, &mut ireq).await;
 
     let start = std::time::Instant::now();
     let mut cost = 0.0;
@@ -205,10 +226,8 @@ pub async fn judge_response(
         return;
     }
 
-    // 1. Budget reserve for the judge call (metered; $0 on local, still flows through C3).
-    //    gemma4 is a REASONING model — it needs enough output budget to finish its
-    //    chain-of-thought and emit the final score, else `content` comes back empty
-    //    (ollama puts the CoT in `reasoning`, `content` only fills once it concludes).
+    // 1. Budget reserve for the judge call (metered through C3 like any inference), with
+    //    room for the 512 output tokens a reasoning judge needs to reach its score.
     let est = crate::budgets::estimate(200, 512);
     let hold = match crate::budgets::reserve(&state.pool, tenant, node, est, None).await {
         Ok(h) => h,
@@ -217,7 +236,7 @@ pub async fn judge_response(
     };
 
     // Judge inference (shared with the synchronous /v1/judge endpoint).
-    let run = match execute_judge(&state, &question, &answer).await {
+    let run = match execute_judge(&state, tenant, &question, &answer).await {
         Some(r) => r,
         None => {
             let _ = crate::budgets::release(&state.pool, tenant, hold).await;
@@ -234,14 +253,14 @@ pub async fn judge_response(
         subject_id: Some(node),
         tier: Some("judge".to_string()),
         capability: Capability::TextChat,
-        chain_id: Some("judge".to_string()),
+        chain_id: Some(state.judge_chain.clone()),
         adapter: run.adapter.clone(),
         model: run.model.clone(),
         api_model_id: run.api_model_id.clone(),
         input_tokens: run.input_tokens,
         output_tokens: run.output_tokens,
         cost_usd: run.cost,
-        cost_estimated: None, // §D LN-4: the C6 judge is a $0 local call with no pre-call estimate
+        cost_estimated: None, // §D LN-4: execute_judge reports the actual cost, not the pre-call estimate
         duration_ms: run.duration_ms,
         status: if run.success {
             CallStatus::Success

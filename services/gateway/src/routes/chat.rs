@@ -623,10 +623,10 @@ pub async fn post_chat(
             recorded_at: Utc::now(),
             run_id: None,
             // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            // source, caller attribution and hold settlement are not carried yet; the cost basis is.
             credential_source: None,
             caller_id: None,
-            cost_basis: None,
+            cost_basis: resp.attribution.as_deref().map(|a| a.cost_basis),
             charged_usd_micros: None,
             reservations: Vec::new(),
         };
@@ -858,10 +858,10 @@ pub async fn post_chat_stream(
                         recorded_at,
                         run_id: None,
                         // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-                        // source, caller attribution, cost basis and hold settlement are not carried yet.
+                        // source, caller attribution and hold settlement are not carried yet; the cost basis is.
                         credential_source: None,
                         caller_id: None,
-                        cost_basis: None,
+                        cost_basis: resp.attribution.as_deref().map(|a| a.cost_basis),
                         charged_usd_micros: None,
                         reservations: Vec::new(),
                     };
@@ -1194,10 +1194,10 @@ impl ModelTurn for GatewayModelTurn<'_> {
             recorded_at: Utc::now(),
             run_id: None,
             // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            // source, caller attribution and hold settlement are not carried yet; the cost basis is.
             credential_source: None,
             caller_id: None,
-            cost_basis: None,
+            cost_basis: resp.attribution.as_deref().map(|a| a.cost_basis),
             charged_usd_micros: None,
             reservations: Vec::new(),
         };

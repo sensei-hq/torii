@@ -73,6 +73,8 @@ pub struct JudgeRun {
     pub output_tokens: Option<u32>,
     pub success: bool,
     pub attempts: u8,
+    /// The engine's cost basis for the last judge call, for its ledger row.
+    pub cost_basis: Option<gateway::types::cost::CostBasis>,
 }
 
 /// Run the judge chain for one question/answer pair (single retry on an empty/unparseable
@@ -172,6 +174,7 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
         output_tokens: r.usage.as_ref().map(|u| u.output_tokens),
         success: r.success,
         attempts: r.attempts.len() as u8,
+        cost_basis: r.attribution.as_deref().map(|a| a.cost_basis),
     })
 }
 
@@ -237,10 +240,10 @@ pub async fn judge_response(
         recorded_at: chrono::Utc::now(),
         run_id: None,
         // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-        // source, caller attribution, cost basis and hold settlement are not carried yet.
+        // source, caller attribution and hold settlement are not carried yet; the cost basis is.
         credential_source: None,
         caller_id: None,
-        cost_basis: None,
+        cost_basis: run.cost_basis,
         charged_usd_micros: None,
         reservations: Vec::new(),
     };

@@ -25,6 +25,7 @@ create table if not exists inference_calls (
 , output_tokens      integer                                           -- nullable; Option<u32>
 , cost_actual        numeric(14,6) not null default 0                 -- §D LN-4b: actual USD cost (was cost_usd). Crate field stays InferenceCall.cost_usd → store.rs writes it here; shield aliases cost_actual AS cost_usd (RequestRow byte-identical).
 , cost_estimated     numeric(14,6)                                     -- §D LN-4: gateway pre-call cost estimate (USD); nullable — some paths (C6 judge) produce none
+, cost_basis         metering.cost_basis                               -- the engine's CostBasis for cost_actual: priced, or a presumption (unpriced/unmetered/presumed), or unbilled; NULL when the engine gave none
 , duration_ms        bigint       not null                             -- u64; bigint avoids overflow for long calls
 , status             metering.call_status not null                     -- CallStatus {success,failed}
 , error_type         text                                              -- nullable; Option<String>

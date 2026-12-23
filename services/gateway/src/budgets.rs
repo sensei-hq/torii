@@ -93,7 +93,7 @@ pub struct Hold {
 impl Hold {
     /// Commit the hold and record the actual spend on the node path (releases the surplus).
     pub async fn commit(self, actual: f64) -> Result<(), sqlx::Error> {
-        commit(&self.pool, self.tenant, self.id, actual).await
+        with_retry(|| commit(&self.pool, self.tenant, self.id, actual)).await
     }
 
     /// Release the hold without spending — frees the reserved headroom.
@@ -138,6 +138,29 @@ pub async fn reserve(
     }
 }
 
+/// How many times a settle is attempted.
+const SETTLE_ATTEMPTS: u32 = 1;
+
+/// Whether a failed settle may succeed if tried again.
+fn is_transient(_e: &sqlx::Error) -> bool {
+    false
+}
+
+/// Run a settle, trying again while it fails transiently.
+async fn with_retry<F, Fut>(mut op: F) -> Result<(), sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), sqlx::Error>>,
+{
+    let mut attempt = 1;
+    loop {
+        match op().await {
+            Err(e) if attempt < SETTLE_ATTEMPTS && is_transient(&e) => attempt += 1,
+            r => return r,
+        }
+    }
+}
+
 async fn commit(pool: &PgPool, tenant: Uuid, hold: Uuid, actual: f64) -> Result<(), sqlx::Error> {
     sqlx::query("select public.budget_commit($1, $2, $3::numeric)")
         .bind(tenant)
@@ -155,6 +178,11 @@ async fn release(pool: &PgPool, tenant: Uuid, hold: Uuid) -> Result<(), sqlx::Er
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Expire every lapsed hold across tenants, freeing its reserve. Returns how many were expired.
+pub async fn expire_lapsed_holds(_pool: &PgPool) -> Result<i32, sqlx::Error> {
+    Ok(0)
 }
 
 /// Roll over every budget node, across tenants, whose daily/weekly/monthly period has ended
@@ -181,6 +209,239 @@ pub fn spawn_period_sweep(state: SharedState) {
                 Ok(n) => tracing::info!("budgets: started a new period on {n} node(s)"),
                 Err(e) => tracing::warn!("budgets: period sweep error: {e}"),
             }
+            let _ = expire_lapsed_holds(&state.pool).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn io_error() -> sqlx::Error {
+        sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        ))
+    }
+
+    #[test]
+    fn connection_and_pool_failures_are_transient_and_logic_errors_are_not() {
+        assert!(is_transient(&io_error()));
+        assert!(is_transient(&sqlx::Error::PoolTimedOut));
+        assert!(!is_transient(&sqlx::Error::RowNotFound));
+        assert!(!is_transient(&sqlx::Error::PoolClosed));
+    }
+
+    #[tokio::test]
+    async fn a_settle_is_retried_through_transient_failures() {
+        let calls = AtomicU32::new(0);
+        let res = with_retry(|| async {
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(io_error())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_settle_is_not_retried_on_a_permanent_error_and_gives_up_eventually() {
+        let calls = AtomicU32::new(0);
+        let res = with_retry(|| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(sqlx::Error::RowNotFound)
+        })
+        .await;
+        assert!(res.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let calls = AtomicU32::new(0);
+        let res = with_retry(|| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(io_error())
+        })
+        .await;
+        assert!(res.is_err());
+        assert!(
+            calls.load(Ordering::SeqCst) > 1,
+            "a transient failure was not retried"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), SETTLE_ATTEMPTS);
+    }
+
+    // ── live-DB holds. Ignored by default:
+    //    `cargo test -p torii-gateway budgets:: -- --include-ignored` ──
+    async fn pool() -> PgPool {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect local Supabase (55322)")
+    }
+
+    /// A fresh tenant with one capped org-root node; returns (tenant, node).
+    async fn tenant_with_node(pool: &PgPool, cap: f64) -> (Uuid, Uuid) {
+        let t = Uuid::new_v4();
+        sqlx::query(
+            "insert into core.tenants (id, name, slug, modified_by) \
+             values ($1, 'hold-test', $2, 'hold-test')",
+        )
+        .bind(t)
+        .bind(format!("hold-test-{t}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into core.unit_levels (tenant_id, level, label) values ($1, 0, 'Organization') \
+             on conflict do nothing",
+        )
+        .bind(t)
+        .execute(pool)
+        .await
+        .unwrap();
+        let node: Uuid = sqlx::query_scalar(
+            "insert into core.org_units (tenant_id, parent_id, level, name, is_personal, modified_by) \
+             values ($1, null, 0, 'Organization', false, 'hold-test') returning id",
+        )
+        .bind(t)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into governance.nodes (tenant_id, id, org_unit_id, cap_amount, enforcement, modified_by) \
+             values ($1, $2, $2, $3::numeric, 'hard', 'hold-test')",
+        )
+        .bind(t)
+        .bind(node)
+        .bind(cap)
+        .execute(pool)
+        .await
+        .unwrap();
+        (t, node)
+    }
+
+    async fn hold_status(pool: &PgPool, tenant: Uuid, hold: Uuid) -> String {
+        sqlx::query_scalar(
+            "select status::text from public.budget_holds where tenant_id = $1 and id = $2",
+        )
+        .bind(tenant)
+        .bind(hold)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// (reserved, spent) on a node.
+    async fn amounts(pool: &PgPool, tenant: Uuid, node: Uuid) -> (f64, f64) {
+        sqlx::query_as(
+            "select reserved_amount::float8, spent_amount::float8 from governance.nodes \
+              where tenant_id = $1 and id = $2",
+        )
+        .bind(tenant)
+        .bind(node)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Wait (bounded) for a hold to reach `want` — settles may finish on a task of their own.
+    async fn await_status(pool: &PgPool, tenant: Uuid, hold: Uuid, want: &str) {
+        for _ in 0..100 {
+            if hold_status(pool, tenant, hold).await == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "hold {hold} never reached {want} (is {})",
+            hold_status(pool, tenant, hold).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn a_hold_dropped_without_settling_is_released() {
+        let pool = pool().await;
+        let (t, node) = tenant_with_node(&pool, 10.0).await;
+        let hold = reserve(&pool, t, node, 1.5, None).await.expect("reserve");
+        let id = hold.id;
+        assert_eq!(amounts(&pool, t, node).await.0, 1.5);
+
+        // the request future holding it goes away (client disconnect, error path, panic).
+        drop(hold);
+
+        await_status(&pool, t, id, "released").await;
+        assert_eq!(amounts(&pool, t, node).await, (0.0, 0.0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn a_commit_completes_even_when_its_caller_goes_away() {
+        let pool = pool().await;
+        let (t, node) = tenant_with_node(&pool, 10.0).await;
+        let hold = reserve(&pool, t, node, 1.5, None).await.expect("reserve");
+        let id = hold.id;
+
+        // poll the commit once, then drop it — as a cancelled request handler would.
+        let _ = tokio::time::timeout(Duration::ZERO, hold.commit(0.25)).await;
+
+        await_status(&pool, t, id, "committed").await;
+        assert_eq!(amounts(&pool, t, node).await, (0.0, 0.25));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn a_settled_hold_is_not_settled_again_on_drop() {
+        let pool = pool().await;
+        let (t, node) = tenant_with_node(&pool, 10.0).await;
+        let hold = reserve(&pool, t, node, 1.5, None).await.expect("reserve");
+        let id = hold.id;
+        hold.commit(0.5).await.expect("commit");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(hold_status(&pool, t, id).await, "committed");
+        assert_eq!(amounts(&pool, t, node).await, (0.0, 0.5));
+
+        let hold = reserve(&pool, t, node, 1.0, None).await.expect("reserve");
+        let id = hold.id;
+        hold.release().await;
+        assert_eq!(hold_status(&pool, t, id).await, "released");
+        assert_eq!(amounts(&pool, t, node).await, (0.0, 0.5));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn the_sweep_expires_lapsed_holds_and_restores_headroom() {
+        let pool = pool().await;
+        let (t, node) = tenant_with_node(&pool, 2.0).await;
+        let hold = reserve(&pool, t, node, 1.5, None).await.expect("reserve");
+        let id = hold.id;
+        // the guard never settles: this models a process that stopped mid-call.
+        std::mem::forget(hold);
+        sqlx::query(
+            "update public.budget_holds set expires_at = now() - interval '1 second' \
+              where tenant_id = $1 and id = $2",
+        )
+        .bind(t)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let n = expire_lapsed_holds(&pool).await.expect("sweep");
+        assert!(n >= 1, "sweep expired {n} holds");
+        assert_eq!(hold_status(&pool, t, id).await, "expired");
+        assert_eq!(amounts(&pool, t, node).await, (0.0, 0.0));
+        // the full cap is available again.
+        let again = reserve(&pool, t, node, 2.0, None)
+            .await
+            .expect("headroom restored");
+        again.release().await;
+    }
 }

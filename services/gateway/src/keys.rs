@@ -36,7 +36,7 @@ use gateway::types::credential::CredentialSource;
 use gateway::types::error::{GatewayError, HumanAction};
 use gateway::types::request::{InferenceRequest, InferenceResponse, RoutingPreferences};
 use gateway::types::trace::{Attempt, AttemptStatus};
-use gateway::{Gateway, SkipReason};
+use gateway::Gateway;
 
 /// Operator setting: the routers whose operator (env) provider key may serve a tenant that has
 /// no credential of its own. A comma-separated list of router names, or `*` for every router.
@@ -231,18 +231,25 @@ pub fn boot_summary(
 /// Whether an engine failure means the tenant has no credential for any router that could have
 /// served the request — the caller's to fix by connecting a provider, not a provider outage.
 ///
-/// `excluded` is what [`TenantRouterPolicy::restrict`] returned for the request. True when
-/// selection admitted nothing and a candidate was excluded by that policy, or when the engine
-/// itself asks for a credential.
+/// `excluded` is what [`TenantRouterPolicy::restrict`] returned for the request. True when the
+/// engine itself asks for a credential, or when that policy excluded a router and the walk then
+/// found nothing to serve the call without an attempt on the tenant's own credential — whatever
+/// stopped the rest of the chain (nothing admitted, a keyless router unavailable on this
+/// instance, a gated endpoint). A failed attempt on the tenant's own credential means a
+/// provider is connected, so that failure is not read as a missing connection.
 pub fn is_provider_not_connected(err: &GatewayError, excluded: bool) -> bool {
     match err {
         GatewayError::AllGated {
             human_action: Some(HumanAction::ProvideCredential),
             ..
         } => true,
-        GatewayError::NoCandidates { skipped, .. } => {
-            let by_policy = SkipReason::ExcludedByPolicy.to_string();
-            excluded && skipped.iter().any(|s| s.ends_with(&by_policy))
+        GatewayError::NoCandidates { .. }
+        | GatewayError::AllAttemptsFailed { .. }
+        | GatewayError::AllGated { .. } => {
+            excluded
+                && !attempts_of(err)
+                    .iter()
+                    .any(|a| a.credential_source == Some(CredentialSource::Caller))
         }
         _ => false,
     }
@@ -773,7 +780,7 @@ mod tests {
                 capability: Capability::TextChat,
                 skipped: vec!["cloud:cloud-model — router disabled".into()],
             },
-            true
+            false
         ));
         assert!(!is_provider_not_connected(
             &GatewayError::Timeout {

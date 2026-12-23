@@ -1356,16 +1356,21 @@ mod tests {
     /// and any fail-closed DB step (model enablement, the budget reserve) answers 500. A 400 from
     /// a handler on this state therefore proves the addressing check ran before all of them.
     fn unreachable_db_state() -> SharedState {
-        use gateway::adapters::AdapterRegistry;
-        use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
-        use std::sync::Arc;
-
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_secs(2))
             .connect_lazy("postgresql://postgres:postgres@127.0.0.1:1/postgres")
             .expect("a lazy pool never connects up front");
+        state_on(pool, Default::default())
+    }
+
+    /// A state over `pool` whose engine runs `config` with no adapters registered.
+    fn state_on(pool: sqlx::PgPool, config: gateway::types::config::GatewayConfig) -> SharedState {
+        use gateway::adapters::AdapterRegistry;
+        use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+        use std::sync::Arc;
+
         let gateway = Arc::new(gateway::Gateway::new(
-            Default::default(),
+            config,
             AdapterRegistry::new(),
             CircuitBreakerManager::new(CircuitBreakerConfig::default()),
         ));
@@ -1450,6 +1455,109 @@ mod tests {
         let body = String::from_utf8_lossy(&body);
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("either `chain` or `model`"), "{body}");
+    }
+
+    /// A tenant whose org root carries a hard cap of `cap`: every caller resolves to it.
+    async fn tenant_with_capped_root(pool: &sqlx::PgPool, cap: f64) -> (Uuid, Uuid) {
+        let t = Uuid::new_v4();
+        sqlx::query(
+            "insert into core.tenants (id, name, slug, modified_by) \
+             values ($1, 'priced-test', $2, 'priced-test')",
+        )
+        .bind(t)
+        .bind(format!("priced-test-{t}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into core.unit_levels (tenant_id, level, label) values ($1, 0, 'Organization') \
+             on conflict do nothing",
+        )
+        .bind(t)
+        .execute(pool)
+        .await
+        .unwrap();
+        let node: Uuid = sqlx::query_scalar(
+            "insert into core.org_units (tenant_id, parent_id, level, name, is_personal, modified_by) \
+             values ($1, null, 0, 'Organization', false, 'priced-test') returning id",
+        )
+        .bind(t)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into governance.nodes (tenant_id, id, org_unit_id, cap_amount, enforcement, modified_by) \
+             values ($1, $2, $2, $3::numeric, 'hard', 'priced-test')",
+        )
+        .bind(t)
+        .bind(node)
+        .bind(cap)
+        .execute(pool)
+        .await
+        .unwrap();
+        (t, node)
+    }
+
+    /// A budgeted chat on a chain whose only model has no pricing is refused before dispatch,
+    /// as the caller's 4xx naming the missing pricing, and nothing stays held or is spent.
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn a_chat_on_an_unpriced_model_is_refused_before_dispatch() {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        let (tenant, node) = tenant_with_capped_root(&pool, 10.0).await;
+        let config: gateway::types::config::GatewayConfig =
+            serde_json::from_value(serde_json::json!({
+                "routers": { "acme": { "url": "http://127.0.0.1:1" } },
+                "models": { "paid-model": {
+                    "id": "paid-model", "provider": "acme", "capabilities": ["text_chat"],
+                    "context_window": 8192, "max_output_tokens": 1024, "pricing": null
+                } },
+                "chains": { "paid": {
+                    "id": "paid", "capability": "text_chat",
+                    "models": [{ "model": "paid-model", "router": "acme", "priority": 1 }],
+                    "fallback_triggers": []
+                } }
+            }))
+            .expect("the fixture config parses");
+        let mut claims = tenant_claims();
+        claims.tenant_id = Some(tenant);
+        let mut req = req_with("hi");
+        req.chain = Some("paid".into());
+
+        let err = post_chat(
+            Extension(claims),
+            State(state_on(pool.clone(), config)),
+            Json(req),
+        )
+        .await
+        .expect_err("an unpriced model must be refused");
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", err.1);
+        assert!(err.1.contains("no pricing"), "{}", err.1);
+
+        // The hold is released (on its own task), and nothing is charged.
+        let mut amounts = (f64::NAN, f64::NAN);
+        for _ in 0..100 {
+            amounts = sqlx::query_as(
+                "select reserved_amount::float8, spent_amount::float8 from governance.nodes \
+                  where tenant_id = $1 and id = $2",
+            )
+            .bind(tenant)
+            .bind(node)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if amounts.0 == 0.0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            amounts,
+            (0.0, 0.0),
+            "(reserved, spent) after a refused call"
+        );
     }
 
     /// A served response for the charge rule: one successful attempt on `plane`, with the

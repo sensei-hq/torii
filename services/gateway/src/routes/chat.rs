@@ -448,7 +448,7 @@ pub(crate) async fn execute_within_allowance(
     if let Some(reserved) = hold {
         let spent = result
             .as_ref()
-            .map(|resp| operator_spend(resp, &operator_routers))
+            .map(|resp| operator_spend(resp, &operator_routers, reserved))
             .unwrap_or(0.0);
         if let Err(e) = crate::allowance::settle(&state.pool, tenant, reserved, spent).await {
             tracing::error!(?e, "chat: platform allowance settle failed");
@@ -458,8 +458,10 @@ pub(crate) async fn execute_within_allowance(
 }
 
 /// The cost of `resp` when an operator key served it: its serving attempt ran on the operator's
-/// credential on one of `operator_routers`. 0 otherwise.
-fn operator_spend(resp: &InferenceResponse, operator_routers: &[String]) -> f64 {
+/// credential on one of `operator_routers`. 0 otherwise. When the cost of an operator-served
+/// call is unknown (an unpriced model, or an adapter that reported no usage) it is charged the
+/// `reserved` hold, never nothing.
+fn operator_spend(resp: &InferenceResponse, operator_routers: &[String], reserved: f64) -> f64 {
     let served_on_operator_key = resp.attempts.last().is_some_and(|a| {
         a.credential_source == Some(gateway::types::credential::CredentialSource::Operator)
             && operator_routers.contains(&a.adapter)
@@ -470,8 +472,7 @@ fn operator_spend(resp: &InferenceResponse, operator_routers: &[String]) -> f64 
     resp.actual_cost
         .as_ref()
         .map(|c| c.total_cost)
-        .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-        .unwrap_or(0.0)
+        .unwrap_or(reserved)
 }
 
 /// What resolving a tenant's credentials found for one request — the context [`engine_error`]
@@ -1518,11 +1519,11 @@ mod tests {
         }
         let operator_routers = vec!["cloud".to_string()];
         let on_operator = served_by("cloud", CredentialSource::Operator);
-        assert_eq!(operator_spend(&on_operator, &operator_routers), 0.25);
+        assert_eq!(operator_spend(&on_operator, &operator_routers, 1.0), 0.25);
         let on_own_key = served_by("cloud", CredentialSource::Caller);
-        assert_eq!(operator_spend(&on_own_key, &operator_routers), 0.0);
+        assert_eq!(operator_spend(&on_own_key, &operator_routers, 1.0), 0.0);
         let keyless = served_by("local", CredentialSource::Operator);
-        assert_eq!(operator_spend(&keyless, &operator_routers), 0.0);
+        assert_eq!(operator_spend(&keyless, &operator_routers, 1.0), 0.0);
     }
 
     // A 2-attempt response (primary failed → local fallback answered) becomes a trace whose

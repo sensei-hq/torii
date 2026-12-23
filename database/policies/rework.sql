@@ -148,6 +148,15 @@ grant select on all tables in schema catalog to authenticated;
 -- (owner-rights view) — exposing it to authenticated would be a cross-tenant leak. Carve it back out
 -- (mirrors the core.api_keys hashed_secret revoke above). It is read only by the service_role gateway.
 revoke select on catalog.chains_for_tenant from authenticated;
+-- Same carve-out for the other owner-rights catalog views the bulk grant sweeps in: each reads
+-- tenant-scoped base tables (tiers/tier_models, endpoint_lockouts) without applying their RLS.
+-- No client reads them; authenticated reads the RLS-covered base tables directly.
+revoke all on catalog.effective_tier_models   from anon, authenticated, public;
+revoke all on catalog.endpoint_lockout_active from anon, authenticated, public;
+-- public.effective_chain_models is service-side only, like the catalog views above (platform
+-- inheritance needs the platform tenant's rows, so it is not security_invoker). Its only reader is
+-- the security definer metering.cloud_equiv, which runs as the owner and is unaffected.
+revoke all on public.effective_chain_models from anon, authenticated, public;
 -- governance LOOKUPS moved config→governance (§D Phase 4: features/modules). Grant them EXPLICITLY
 -- (not a blanket `grant on all tables in schema governance`) so the gateway-internal shield
 -- feature_governance_for_tenant — all-tenant rows, no security_invoker — is never swept in. The

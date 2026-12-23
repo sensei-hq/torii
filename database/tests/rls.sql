@@ -16,7 +16,7 @@ begin
     join pg_namespace n on n.oid = c.relnamespace
     where c.relkind = 'r'
       and n.nspname in ('core', 'public', 'audit', 'device', 'catalog', 'keyvault', 'governance', 'metering',
-                        'registry', 'runs')
+                        'registry', 'runs', 'config')
       and exists (
         select 1 from pg_attribute a
         where a.attrelid = c.oid and a.attname = 'tenant_id' and not a.attisdropped
@@ -111,6 +111,82 @@ begin;
     end if;
 
     raise notice 'isolation negatives OK';
+  end $$;
+rollback;
+
+\echo '== 3. owner-rights views: none selectable by anon/authenticated =='
+-- A view WITHOUT security_invoker runs with its owner's rights, so the base tables' RLS does not
+-- apply to the caller; a materialized view never applies it. Either one granted to anon or
+-- authenticated returns every tenant's rows. Those views are gateway-internal (service_role) — the
+-- API roles must read the RLS-covered base tables instead, or the view must be security_invoker.
+do $$
+declare
+  bad text;
+begin
+  select string_agg(format('%I.%I (%s)', n.nspname, c.relname,
+                           concat_ws('+',
+                             case when has_table_privilege('anon', c.oid, 'select') then 'anon' end,
+                             case when has_table_privilege('authenticated', c.oid, 'select') then 'authenticated' end)),
+                    ', ' order by n.nspname, c.relname)
+    into bad
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  where c.relkind in ('v', 'm')
+    -- every schema except Postgres' own and the Supabase-managed ones, so a new app schema is covered
+    and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast', 'extensions', 'auth', 'storage',
+                          'realtime', '_realtime', 'vault', 'graphql', 'graphql_public', 'net', 'pgsodium',
+                          'pgsodium_masks', 'supabase_functions', 'supabase_migrations', 'cron', 'pgbouncer',
+                          '_analytics')
+    and n.nspname not like 'pg\_%'
+    and not (c.relkind = 'v' and coalesce(c.reloptions, '{}') @> array['security_invoker=true'])
+    and (has_table_privilege('anon', c.oid, 'select')
+         or has_table_privilege('authenticated', c.oid, 'select'));
+
+  if bad is not null then
+    raise exception 'view privileges FAILED: %', bad;
+  end if;
+  raise notice 'owner-rights view privileges OK';
+end $$;
+
+\echo '== 4. effective_chain_models: tenant-scoped for API roles =='
+begin;
+  insert into core.tenants(id, name, slug, is_platform, status, modified_by)
+    values ('99999999-9999-9999-9999-999999999999', 'TestB', 'testb', false, 'active', 'test')
+    on conflict (id) do nothing;
+  insert into catalog.chains(tenant_id, id, name, capability_id, modified_by)
+    select '99999999-9999-9999-9999-999999999999', 'c4a10000-0000-0000-0000-000000000099',
+           'tenant-b-only', ct.id, 'test'
+    from catalog.capability_types ct order by ct.id limit 1;
+  insert into catalog.chain_models(tenant_id, fallback_chain_id, router_id, model_id, sequence_order, modified_by)
+    select '99999999-9999-9999-9999-999999999999', 'c4a10000-0000-0000-0000-000000000099',
+           me.router_id, me.model_id, 1, 'test'
+    from catalog.model_endpoints me order by me.router_id, me.model_id limit 1;
+
+  -- authenticated user of the platform tenant (tenant A): must never see tenant B's chain.
+  set local role authenticated;
+  set local request.jwt.claims = '{"sub":"cccccccc-cccc-cccc-cccc-cccccccccccc","tenant_id":"00000000-0000-0000-0000-000000000000"}';
+  do $$
+  begin
+    begin
+      if exists (select 1 from public.effective_chain_models
+                  where tenant_id = '99999999-9999-9999-9999-999999999999') then
+        raise exception 'FAIL effective_chain_models: tenant scoping (authenticated)';
+      end if;
+    exception when insufficient_privilege then null;
+    end;
+  end $$;
+
+  set local role anon;
+  set local request.jwt.claims = '{}';
+  do $$
+  begin
+    begin
+      if exists (select 1 from public.effective_chain_models) then
+        raise exception 'FAIL effective_chain_models: tenant scoping (anon)';
+      end if;
+    exception when insufficient_privilege then null;
+    end;
+    raise notice 'effective_chain_models tenant scoping OK';
   end $$;
 rollback;
 

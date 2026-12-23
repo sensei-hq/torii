@@ -10,7 +10,8 @@ engine, and persists every call. (Module: [`docs/modules/C1-gateway-service.md`]
    from `catalog.routers` / `catalog.models` / `catalog.model_endpoints` / `catalog.chains` +
    `catalog.chain_models` (the platform tenant's) →
    `Gateway::new(config, adapters, breaker)` with the cloud adapters + (if Ollama is up) the local
-   `ollama` adapter → `refresh_router_keys(env)` injects provider keys.
+   `ollama` adapter → `refresh_router_keys(env)` injects operator provider keys, only for the
+   routers the operator allows (see [Provider credentials](#provider-credentials)).
 2. **Auth** — a tower middleware validates the JWT against the Supabase **JWKS**
    (`$PUBLIC_SUPABASE_URL/auth/v1/.well-known/jwks.json`, RS256/ES256) and extracts `tenant_id` / `role`
    claims. HS256 fallback if `SUPABASE_JWT_SECRET` is set. `/v1/*` is gated; `/health` is open.
@@ -24,7 +25,8 @@ engine, and persists every call. (Module: [`docs/modules/C1-gateway-service.md`]
 # env (values are git-ignored; the local Supabase DB is postgres:postgres@127.0.0.1:54322)
 export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres
 export PUBLIC_SUPABASE_URL=http://127.0.0.1:54321
-export ANTHROPIC_API_KEY=... OPENAI_API_KEY=...        # BYOK; resolved per router.api_key_env_var
+export ANTHROPIC_API_KEY=... OPENAI_API_KEY=...        # operator keys, per router.api_key_env_var
+export TORII_OPERATOR_KEY_ROUTERS='*'                   # dev opt-in: let them serve every tenant
 # optional: export SUPABASE_JWT_SECRET=...             # enables the HS256 fallback
 
 cargo run -p torii-gateway                              # listens on 127.0.0.1:8787
@@ -33,6 +35,27 @@ curl -s localhost:8787/health                           # {"status":"ok"}
 
 Config comes from the seeded DB (`dbd apply && dbd import` from `database/`). `GET /v1/status` (authed)
 shows the assembled routers/models/adapters.
+
+## Provider credentials
+
+A tenant's call is served on the tenant's **own** provider credential (BYOK, F3 vault — connected in
+Connections), on a router that needs no key (e.g. local `ollama`), or on the **operator's** env key
+(`router.api_key_env_var`) only for routers named in `TORII_OPERATOR_KEY_ROUTERS`:
+
+| `TORII_OPERATOR_KEY_ROUTERS` | Operator env keys serve tenants on |
+|---|---|
+| unset / empty (default, production) | no router |
+| `anthropic,openai` | the named routers |
+| `*` (dev opt-in) | every router |
+
+Routers outside the allowance have their `api_key_env` cleared at boot and are excluded per request
+for tenants without a credential of their own, so no call reaches them on an operator key. When no
+router is left, `/v1/chat`, `/v1/chat/stream`, `/v1/ask` and the tool loop answer
+`403 {"code":"provider_not_connected"}` (DECISIONS §12 (c)). The boot log reports the allowance and how
+many key-requiring routers have an operator key (`keys: operator-key allowance: none; 0/N …`). Each
+call's stored trace records whose credential served every attempt (`credential_source`: `caller` or
+`operator`), never the value. Platform-internal calls that carry no tenant credential (the C6 judge,
+RAG embedding) get no operator env key for a router outside the allowance either.
 
 ## Verified end-to-end
 
@@ -87,8 +110,6 @@ scope authz, descriptor, no-secret-surface).
   `analytics_refresh_mviews()` / periodic `analytics_rollup_reconcile()` schedule isn't running yet;
   refresh is on-demand. Enable `pg_cron` (or wire the scheduled-job runner) in the deploy env.
 
-- **F3 key vault** — provider keys are read from **env** (`router.api_key_env_var`), not the encrypted
-  `router_credentials` AES-GCM vault. Replace the env resolver with vault decryption (`// TODO(F3)` in `keys.rs`).
 - **Cloud provider seed audit** — several seeded `api_model_id`s were placeholders and some `api_base_url`s
   wrong (e.g. the ollama base doubled `/v1`). The local (ollama→gemma) path is corrected + verified; the
   cloud routers still need a full audit of real provider model ids / base URLs.

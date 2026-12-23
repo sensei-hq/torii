@@ -37,22 +37,81 @@ pub struct EmbedChain {
     pub model: String,
 }
 
-/// Check a configured embedding chain. Not yet implemented: refuses every chain.
+/// Check a configured embedding chain against the `vector(1024)` contract. Ready only when the
+/// chain exists, is an embedding chain, runs ONE model (two models embed into two vector spaces:
+/// a fallback from one to the other would index or query with incomparable vectors and silently
+/// wreck retrieval — the same model on several routers is fine), and that model's
+/// catalog-declared output dimension equals [`EMBED_DIM`]. `declared_dims` maps a model to the
+/// `output_dim` its `embedding` capability row declares. The `Err` is the operator-facing reason.
 pub fn check_embed_chain(
-    _name: &str,
-    _chain: Option<&FallbackChainConfig>,
-    _declared_dims: &HashMap<String, i64>,
+    name: &str,
+    chain: Option<&FallbackChainConfig>,
+    declared_dims: &HashMap<String, i64>,
 ) -> Result<EmbedChain, String> {
-    Err(String::new())
+    let chain = chain.ok_or_else(|| {
+        format!(
+            "embedding chain '{name}' is not configured \
+             (no active chain with active members in the catalog)"
+        )
+    })?;
+    if chain.capability != Capability::TextEmbed {
+        return Err(format!(
+            "chain '{name}' is a {:?} chain, not an embedding chain",
+            chain.capability
+        ));
+    }
+    let model = chain
+        .models
+        .first()
+        .map(|e| e.model.clone())
+        .ok_or_else(|| format!("embedding chain '{name}' has no members"))?;
+    if let Some(other) = chain.models.iter().find(|e| e.model != model) {
+        return Err(format!(
+            "embedding chain '{name}' must run one model (one vector space); \
+             it mixes '{model}' and '{}'",
+            other.model
+        ));
+    }
+    match declared_dims.get(&model) {
+        Some(&d) if d == EMBED_DIM as i64 => Ok(EmbedChain {
+            name: name.to_string(),
+            model,
+        }),
+        Some(&d) => Err(format!(
+            "embedding model '{model}' (chain '{name}') declares output_dim {d}, \
+             but the index is vector({EMBED_DIM})"
+        )),
+        None => Err(format!(
+            "embedding model '{model}' (chain '{name}') declares no output_dim on its catalog \
+             embedding capability; the index is vector({EMBED_DIM})"
+        )),
+    }
 }
 
-/// Resolve and check the named embedding chain against the loaded config and the catalog.
+/// Resolve and check the named embedding chain against the loaded config and the catalog's
+/// declared output dimensions (`catalog.model_capabilities.capability_details->>'output_dim'`
+/// on the `embedding` capability).
 pub async fn resolve_embed_chain(
-    _pool: &sqlx::PgPool,
+    pool: &sqlx::PgPool,
     config: &GatewayConfig,
     name: &str,
 ) -> Result<EmbedChain, String> {
-    check_embed_chain(name, config.chains.get(name), &HashMap::new())
+    let chain = config.chains.get(name);
+    let models: Vec<String> = chain
+        .map(|c| c.models.iter().map(|e| e.model.clone()).collect())
+        .unwrap_or_default();
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "select m.full_name::text, (mc.capability_details->>'output_dim')::bigint \
+           from catalog.models m \
+           join catalog.model_capabilities mc on mc.model_id = m.id and mc.supported \
+           join catalog.capability_types c on c.id = mc.capability_id and c.name = 'embedding' \
+          where m.full_name = any($1) and mc.capability_details ? 'output_dim'",
+    )
+    .bind(&models)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("embedding chain '{name}': catalog lookup failed: {e}"))?;
+    check_embed_chain(name, chain, &rows.into_iter().collect())
 }
 
 /// Validate a single embedding row's dimensionality (fail-closed).

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::{
@@ -449,6 +450,15 @@ fn error_response(code: StatusCode, msg: &str) -> Response {
         })
 }
 
+/// What a served call cost: the provider-reported actual, else the engine's estimate, else 0.
+pub(crate) fn metered_cost(resp: &InferenceResponse) -> f64 {
+    resp.actual_cost
+        .as_ref()
+        .map(|c| c.total_cost)
+        .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
+        .unwrap_or(0.0)
+}
+
 // ---------------------------------------------------------------------------
 // POST /v1/chat
 // ---------------------------------------------------------------------------
@@ -479,15 +489,18 @@ pub async fn post_chat(
     // its own independent cap-gated reserve → no shared-hold budget bypass.
     let (tenant, node, hold) = reserve_budget(&state, &claims, input_est, max_tokens).await?;
 
+    // C3: the call runs with its hold — the actual spend is committed (the surplus released), or
+    // the hold released if inference failed — and completes even if this request goes away.
     let start = Instant::now();
-    let exec = state.gateway.execute(&ireq).await;
+    let gw = Arc::clone(&state.gateway);
+    let exec = hold
+        .run(async move { gw.execute(&ireq).await }, metered_cost)
+        .await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
     let resp = match exec {
         Ok(r) => r,
         Err(e) => {
-            // inference failed — release the hold so no headroom is consumed.
-            hold.release().await;
             // Don't disclose upstream/provider internals to the client — log server-side.
             tracing::error!("chat: gateway execute error: {}", e);
             return Err((
@@ -511,22 +524,9 @@ pub async fn post_chat(
         }
     };
     let model = resp.model.clone();
-    let cost_usd = resp
-        .actual_cost
-        .as_ref()
-        .map(|c| c.total_cost)
-        .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-        .unwrap_or(0.0);
+    let cost_usd = metered_cost(&resp);
     let input_tokens = resp.usage.as_ref().map(|u| u.input_tokens);
     let output_tokens = resp.usage.as_ref().map(|u| u.output_tokens);
-
-    // C3: commit the actual spend against the reserved hold (releases the surplus).
-    if let Err(e) = hold.commit(cost_usd).await {
-        tracing::warn!(
-            "chat: budget commit failed (spend not recorded on node): {}",
-            e
-        );
-    }
 
     let chat_response = ChatResponse {
         content,
@@ -1085,26 +1085,19 @@ impl ModelTurn for GatewayModelTurn<'_> {
             .await
             .map_err(|(code, msg)| tools::ToolError::Transport(format!("budget {code}: {msg}")))?;
 
+        // The turn runs with its hold: committed or released even if the request goes away.
         let start = Instant::now();
-        let exec = self.state.gateway.execute(&ireq).await;
+        let gw = Arc::clone(&self.state.gateway);
+        let exec = hold
+            .run(async move { gw.execute(&ireq).await }, metered_cost)
+            .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let resp = match exec {
             Ok(r) => r,
-            Err(e) => {
-                hold.release().await;
-                return Err(tools::ToolError::Transport(format!("engine: {e}")));
-            }
+            Err(e) => return Err(tools::ToolError::Transport(format!("engine: {e}"))),
         };
 
-        let cost = resp
-            .actual_cost
-            .as_ref()
-            .map(|c| c.total_cost)
-            .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-            .unwrap_or(0.0);
-        if let Err(e) = hold.commit(cost).await {
-            tracing::warn!("chat/tools: budget commit failed: {e}");
-        }
+        let cost = metered_cost(&resp);
         *self.total_cost.lock().unwrap() += cost;
         if let Some(m) = &resp.model {
             *self.last_model.lock().unwrap() = Some(m.clone());

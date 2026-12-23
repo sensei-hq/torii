@@ -39,7 +39,7 @@ use crate::{
     routes::{
         chat::{
             auto_fallback_enabled, build_trace, inject_tenant_credentials, masking_enabled,
-            reserve_budget,
+            metered_cost, reserve_budget,
         },
         rpc::authorize,
     },
@@ -285,13 +285,16 @@ pub async fn ask(
         Ok(v) => v,
         Err((code, msg)) => return (code, msg).into_response(),
     };
+    // The call runs with its hold: committed or released even if the request goes away.
     let start = Instant::now();
-    let exec = state.gateway.execute(&ireq).await;
+    let gw = std::sync::Arc::clone(&state.gateway);
+    let exec = hold
+        .run(async move { gw.execute(&ireq).await }, metered_cost)
+        .await;
     let duration_ms = start.elapsed().as_millis() as u64;
     let resp = match exec {
         Ok(r) => r,
         Err(e) => {
-            hold.release().await;
             tracing::error!("ask: gateway execute error: {e}");
             return (StatusCode::BAD_GATEWAY, "upstream provider error").into_response();
         }
@@ -306,18 +309,9 @@ pub async fn ask(
         }
     };
     let model = resp.model.clone();
-    let cost_usd = resp
-        .actual_cost
-        .as_ref()
-        .map(|c| c.total_cost)
-        .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-        .unwrap_or(0.0);
+    let cost_usd = metered_cost(&resp);
     let input_tokens = resp.usage.as_ref().map(|u| u.input_tokens);
     let output_tokens = resp.usage.as_ref().map(|u| u.output_tokens);
-
-    if let Err(e) = hold.commit(cost_usd).await {
-        tracing::warn!("ask: budget commit failed (spend not recorded on node): {e}");
-    }
 
     // 4. Persist the RW5 Ask thread + citations (best-effort — never fails the answer).
     let store = PgGatewayStore {

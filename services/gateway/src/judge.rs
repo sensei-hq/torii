@@ -205,15 +205,13 @@ pub async fn judge_response(
         Err(_) => return,
     };
 
-    // Judge inference (shared with the synchronous /v1/judge endpoint).
-    let run = match execute_judge(&state, &question, &answer).await {
-        Some(r) => r,
-        None => {
-            hold.release().await;
-            return;
-        }
+    // Judge inference (shared with the synchronous /v1/judge endpoint), run with its hold:
+    // committed, or released if the judge produced nothing.
+    let (st, q, a) = (state.clone(), question.clone(), answer.clone());
+    let call = async move { execute_judge(&st, &q, &a).await.ok_or(()) };
+    let Ok(run) = hold.run(call, |r| r.cost).await else {
+        return;
     };
-    let _ = hold.commit(run.cost).await;
 
     // Persist the judge's own inference_calls row (the judge IS inference).
     let judge_call = InferenceCall {

@@ -81,79 +81,128 @@ pub async fn resolve_node(pool: &PgPool, tenant: Uuid, subject: Uuid) -> Result<
     root.ok_or(BudgetError::NoNode)
 }
 
-/// How budget holds are kept and settled (operator config). Stub — see the following commit.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The expiry `budget_reserve` gives a new hold before its holder first renews it — the database's
+/// fallback for a holder that never renews.
+const RESERVE_TTL: Duration = Duration::from_secs(300);
+/// Default hold ttl past its last renewal (`TORII_BUDGET_HOLD_TTL_SECS` overrides).
+const DEFAULT_HOLD_TTL: Duration = Duration::from_secs(300);
+/// Default window a commit is retried through transient failures before it is parked
+/// (`TORII_BUDGET_COMMIT_RETRY_SECS` overrides). Long enough to ride out a database restart or
+/// failover; the hold keeps being renewed meanwhile, so it does not lapse.
+const DEFAULT_COMMIT_RETRY: Duration = Duration::from_secs(120);
+/// First backoff between settle attempts, doubling up to [`MAX_SETTLE_BACKOFF`] (jittered).
+const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_SETTLE_BACKOFF: Duration = Duration::from_secs(5);
+
+/// How budget holds are kept alive and settled — operator config, read once from the environment
+/// ([`HoldPolicy::from_env`]); the defaults apply to anything unset or invalid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HoldPolicy {
-    /// How long a hold lives past its last renewal.
+    /// How long a hold lives past its last renewal. A live hold is renewed every third of this (or
+    /// of [`RESERVE_TTL`], when shorter), so it never lapses while its call runs; a hold whose
+    /// holder stopped lapses within one ttl of its last renewal.
     pub ttl: Duration,
-    /// How a commit is retried through transient failures.
+    /// How a commit is retried through transient failures before it is parked.
     pub commit_retry: RetryPolicy,
 }
 
-/// How long, and how often, a settle is retried. Stub — see the following commit.
-#[cfg_attr(not(test), allow(dead_code))]
+/// How long, and how often, a settle is retried through transient failures.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RetryPolicy {
+    /// Retries stop once this much time has passed since the first attempt.
     pub window: Duration,
+    /// Backoff after the first failure; it doubles after each further one, up to `max_backoff`.
     pub first_backoff: Duration,
     pub max_backoff: Duration,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl HoldPolicy {
-    pub fn from_lookup(_get: impl Fn(&str) -> Option<String>) -> Self {
-        Self::default()
+    /// The policy from `TORII_BUDGET_HOLD_TTL_SECS` and `TORII_BUDGET_COMMIT_RETRY_SECS`.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// The policy from a key lookup; an unset, unparsable or zero value takes its default.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let secs = |key: &str| {
+            get(key)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|s| *s > 0)
+                .map(Duration::from_secs)
+        };
+        let d = Self::default();
+        Self {
+            ttl: secs("TORII_BUDGET_HOLD_TTL_SECS").unwrap_or(d.ttl),
+            commit_retry: RetryPolicy {
+                window: secs("TORII_BUDGET_COMMIT_RETRY_SECS").unwrap_or(d.commit_retry.window),
+                ..d.commit_retry
+            },
+        }
+    }
+
+    /// How often a live hold is renewed: a third of the shortest expiry it can have.
+    fn renew_every(&self) -> Duration {
+        (self.ttl.min(RESERVE_TTL) / 3).max(Duration::from_millis(100))
     }
 }
 
 impl Default for HoldPolicy {
     fn default() -> Self {
         Self {
-            ttl: Duration::from_secs(300),
+            ttl: DEFAULT_HOLD_TTL,
             commit_retry: RetryPolicy {
-                window: Duration::from_millis(700),
+                window: DEFAULT_COMMIT_RETRY,
                 first_backoff: SETTLE_BACKOFF,
-                max_backoff: Duration::from_millis(400),
+                max_backoff: MAX_SETTLE_BACKOFF,
             },
         }
     }
 }
 
-/// A reserved budget hold. Settle it exactly once: [`Hold::commit`] with the actual spend, or
-/// [`Hold::release`] when the call failed.
+/// The process's hold policy, read from the environment on first use.
+fn policy() -> HoldPolicy {
+    static POLICY: std::sync::OnceLock<HoldPolicy> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(HoldPolicy::from_env)
+}
+
+/// A reserved budget hold. Settle it exactly once: [`Hold::run`] around the metered call (commits
+/// its cost, or releases on failure), or [`Hold::commit`] / [`Hold::release`] directly.
 ///
-/// Settling does not depend on the request that took the hold running to the end: a settle runs on
-/// a task of its own (it completes even if the awaiting handler is cancelled), and a hold dropped
-/// unsettled — the client went away, an early return, a panic — is released from `Drop`. A hold
-/// that still never settles (the process stopped) lapses at its expiry and is freed by the next
-/// reserve on its path or the background sweep.
+/// While it is unsettled the hold is renewed on the policy's ttl, so a long call keeps its reserve.
+/// Settling does not depend on the request that took the hold running to the end: the metered call
+/// in [`Hold::run`] and every settle run on a task of their own (they complete even if the
+/// awaiting handler is cancelled), and a hold dropped unsettled before its call started — an early
+/// return, a panic — is released from `Drop`. A hold that still never settles (the process
+/// stopped) is no longer renewed, lapses at its expiry and is freed by the next reserve on its path
+/// or the background sweep.
 #[must_use = "a hold must be committed or released"]
 pub struct Hold {
     pool: PgPool,
     tenant: Uuid,
     id: Uuid,
+    policy: HoldPolicy,
+    renewal: Option<tokio::task::AbortHandle>,
     settled: bool,
 }
 
 impl Hold {
-    /// Commit the hold and record the actual spend on the node path (releases the surplus).
-    /// Transient database failures are retried; `budget_commit` acts at most once per hold, so a
-    /// retry after an attempt whose reply was lost never charges twice.
-    pub async fn commit(mut self, actual: f64) -> Result<(), sqlx::Error> {
-        self.settled = true;
-        let (pool, tenant, id) = (self.pool.clone(), self.tenant, self.id);
-        let res =
-            settle(async move { with_retry(|| commit(&pool, tenant, id, actual)).await }).await;
-        if let Err(e) = &res {
-            // The hold stays active and lapses at its expiry, which frees its reserve.
-            tracing::error!(hold = %id, "budgets: commit failed after retries, spend not recorded: {e}");
+    fn new(pool: PgPool, tenant: Uuid, id: Uuid, policy: HoldPolicy) -> Self {
+        let renewal = Some(spawn_renewal(pool.clone(), tenant, id, policy));
+        Hold {
+            pool,
+            tenant,
+            id,
+            policy,
+            renewal,
+            settled: false,
         }
-        res
     }
 
-    /// Run the metered call and settle the hold with its outcome. Stub — see the following commit.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Run the metered provider call and settle the hold with its outcome — commit `cost` of a
+    /// success, release on a failure. The call and its settle run on a task of their own, so once
+    /// the call has started, cancelling the caller (the client went away) neither drops the call
+    /// nor skips its commit: what the provider served is charged. Returns the call's outcome as
+    /// soon as it is known; the commit carries on behind it.
     pub async fn run<T, E, F, C>(self, call: F, cost: C) -> Result<T, E>
     where
         F: std::future::Future<Output = Result<T, E>> + Send + 'static,
@@ -161,21 +210,61 @@ impl Hold {
         T: Send + 'static,
         E: Send + 'static,
     {
-        let out = call.await;
-        match &out {
-            Ok(v) => {
-                let _ = self.commit(cost(v)).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let out = call.await;
+            let spent = out.as_ref().ok().map(cost);
+            let _ = tx.send(out);
+            match spent {
+                Some(actual) => {
+                    let _ = self.commit(actual).await;
+                }
+                None => self.release().await,
             }
-            Err(_) => self.release().await,
+        });
+        match rx.await {
+            Ok(out) => out,
+            // The task ended without an outcome: the call panicked (the hold was released on drop).
+            Err(_) => panic!("budgets: the metered call panicked"),
         }
-        out
+    }
+
+    /// Commit the hold and record the actual spend on the node path (releases the surplus).
+    /// Transient database failures are retried for the policy's window; `budget_commit` acts at
+    /// most once per hold, so a retry after an attempt whose reply was lost never charges twice.
+    /// A commit still failing when the window ends returns the error but is not dropped: it keeps
+    /// being retried on its own task, with the hold renewed meanwhile, until it lands.
+    pub async fn commit(mut self, actual: f64) -> Result<(), sqlx::Error> {
+        self.settled = true;
+        let (pool, tenant, id) = (self.pool.clone(), self.tenant, self.id);
+        let renewal = self.renewal.take();
+        let res = commit_or_park(
+            self.policy.commit_retry,
+            self.policy.renew_every(),
+            move || {
+                let pool = pool.clone();
+                async move { commit(&pool, tenant, id, actual).await }
+            },
+            move || stop_renewal(renewal),
+        )
+        .await;
+        if let Err(e) = &res {
+            tracing::error!(hold = %id, "budgets: commit not recorded yet, still retrying: {e}");
+        }
+        res
     }
 
     /// Release the hold without spending — frees the reserved headroom.
     pub async fn release(mut self) {
         self.settled = true;
         let (pool, tenant, id) = (self.pool.clone(), self.tenant, self.id);
-        if let Err(e) = settle(async move { with_retry(|| release(&pool, tenant, id)).await }).await
+        let (retry, renewal) = (self.policy.commit_retry, self.renewal.take());
+        if let Err(e) = settle(async move {
+            let res = retry_for(retry, || release(&pool, tenant, id)).await;
+            stop_renewal(renewal);
+            res
+        })
+        .await
         {
             tracing::warn!(hold = %id, "budgets: release failed (the hold lapses at its expiry): {e}");
         }
@@ -187,17 +276,55 @@ impl Drop for Hold {
         if self.settled {
             return;
         }
+        let renewal = self.renewal.take();
         // Dropped unsettled: release on a task of its own. With no runtime left (shutdown) the
-        // hold lapses at its expiry instead.
+        // hold is not renewed any more and lapses at its expiry instead.
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            stop_renewal(renewal);
             return;
         };
-        let (pool, tenant, id) = (self.pool.clone(), self.tenant, self.id);
+        let (pool, tenant, id, retry) = (
+            self.pool.clone(),
+            self.tenant,
+            self.id,
+            self.policy.commit_retry,
+        );
         rt.spawn(async move {
-            if let Err(e) = with_retry(|| release(&pool, tenant, id)).await {
+            if let Err(e) = retry_for(retry, || release(&pool, tenant, id)).await {
                 tracing::warn!(hold = %id, "budgets: release of an unsettled hold failed (it lapses at its expiry): {e}");
             }
+            stop_renewal(renewal);
         });
+    }
+}
+
+/// Renew a live hold on the policy's ttl — at once (so the configured ttl replaces the reserve's
+/// fallback), then every [`HoldPolicy::renew_every`] — until it is no longer active or the task is
+/// stopped when the hold settles.
+fn spawn_renewal(
+    pool: PgPool,
+    tenant: Uuid,
+    id: Uuid,
+    policy: HoldPolicy,
+) -> tokio::task::AbortHandle {
+    let ttl = i32::try_from(policy.ttl.as_secs().max(1)).unwrap_or(i32::MAX);
+    tokio::spawn(async move {
+        loop {
+            match extend(&pool, tenant, id, ttl).await {
+                Ok(true) => {}
+                // settled or expired: nothing left to keep alive.
+                Ok(false) => return,
+                Err(e) => tracing::warn!(hold = %id, "budgets: hold renewal failed, retrying: {e}"),
+            }
+            tokio::time::sleep(policy.renew_every()).await;
+        }
+    })
+    .abort_handle()
+}
+
+fn stop_renewal(renewal: Option<tokio::task::AbortHandle>) {
+    if let Some(r) = renewal {
+        r.abort();
     }
 }
 
@@ -211,8 +338,8 @@ where
         .unwrap_or_else(|e| Err(sqlx::Error::Protocol(format!("budget settle task: {e}"))))
 }
 
-/// Hard reserve `amount` against `node`'s ancestor path. Maps the DB
-/// `check_violation` (over a hard cap) → [`BudgetError::Exceeded`].
+/// Hard reserve `amount` against `node`'s ancestor path under the process's [`HoldPolicy`]. Maps
+/// the DB `check_violation` (over a hard cap) → [`BudgetError::Exceeded`].
 pub async fn reserve(
     pool: &PgPool,
     tenant: Uuid,
@@ -220,17 +347,17 @@ pub async fn reserve(
     amount: f64,
     idem: Option<&str>,
 ) -> Result<Hold, BudgetError> {
-    reserve_with(pool, tenant, node, amount, idem, HoldPolicy::default()).await
+    reserve_with(pool, tenant, node, amount, idem, policy()).await
 }
 
-/// [`reserve`] under an explicit hold policy. Stub — see the following commit.
+/// [`reserve`] under an explicit hold policy.
 pub async fn reserve_with(
     pool: &PgPool,
     tenant: Uuid,
     node: Uuid,
     amount: f64,
     idem: Option<&str>,
-    _policy: HoldPolicy,
+    policy: HoldPolicy,
 ) -> Result<Hold, BudgetError> {
     let res =
         sqlx::query_scalar::<_, Uuid>("select public.budget_reserve($1, $2, $3::numeric, $4)")
@@ -241,12 +368,7 @@ pub async fn reserve_with(
             .fetch_one(pool)
             .await;
     match res {
-        Ok(id) => Ok(Hold {
-            pool: pool.clone(),
-            tenant,
-            id,
-            settled: false,
-        }),
+        Ok(id) => Ok(Hold::new(pool.clone(), tenant, id, policy)),
         Err(e) => {
             // 23514 = check_violation — raised by budget_reserve over a hard cap.
             if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23514") {
@@ -257,10 +379,6 @@ pub async fn reserve_with(
         }
     }
 }
-
-/// How many times a settle is attempted (with a doubling backoff from [`SETTLE_BACKOFF`]).
-const SETTLE_ATTEMPTS: u32 = 4;
-const SETTLE_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Whether a failed settle may succeed if tried again: a dropped connection, an exhausted pool, or a
 /// database error that names a transient condition (serialization failure, deadlock, lock timeout,
@@ -279,52 +397,105 @@ fn is_transient(e: &sqlx::Error) -> bool {
     }
 }
 
-/// Run a settle, trying again while it fails transiently.
-async fn with_retry<F, Fut>(mut op: F) -> Result<(), sqlx::Error>
+/// The backoff after the `n`th failed attempt (1-based): doubling from `first_backoff`, capped at
+/// `max_backoff`, with up to a quarter of it added at random so many retrying holds spread out.
+fn backoff(policy: &RetryPolicy, n: u32) -> Duration {
+    let base = policy
+        .first_backoff
+        .saturating_mul(2u32.saturating_pow(n.saturating_sub(1)))
+        .min(policy.max_backoff);
+    let quarter = base.as_micros() as u64 / 4;
+    let jitter = if quarter == 0 {
+        0
+    } else {
+        (Uuid::new_v4().as_u128() % u128::from(quarter)) as u64
+    };
+    base + Duration::from_micros(jitter)
+}
+
+/// Run a settle, trying again while it fails transiently and the policy's window has not ended.
+async fn retry_for<F, Fut>(policy: RetryPolicy, mut op: F) -> Result<(), sqlx::Error>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<(), sqlx::Error>>,
 {
-    let mut attempt = 1;
+    let started = tokio::time::Instant::now();
+    let mut failures = 0;
     loop {
         match op().await {
-            Err(e) if attempt < SETTLE_ATTEMPTS && is_transient(&e) => {
-                tracing::warn!("budgets: settle attempt {attempt} failed, retrying: {e}");
-                tokio::time::sleep(SETTLE_BACKOFF * 2u32.pow(attempt - 1)).await;
-                attempt += 1;
+            Err(e) if is_transient(&e) && started.elapsed() < policy.window => {
+                failures += 1;
+                tracing::warn!("budgets: settle attempt {failures} failed, retrying: {e}");
+                let left = policy.window.saturating_sub(started.elapsed());
+                tokio::time::sleep(backoff(&policy, failures).min(left)).await;
             }
             r => return r,
         }
     }
 }
 
-/// Run a settle under a retry policy. Stub — see the following commit.
-#[cfg_attr(not(test), allow(dead_code))]
-async fn retry_for<F, Fut>(_policy: RetryPolicy, op: F) -> Result<(), sqlx::Error>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<(), sqlx::Error>>,
-{
-    with_retry(op).await
-}
-
-/// Commit within the retry window, then keep trying. Stub — see the following commit.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Commit on a task of its own: retry it through transient failures for the policy's window and
+/// return how that went. A commit still failing transiently when the window ends is parked rather
+/// than dropped — the task keeps trying it every `park_every` until it lands or fails for good —
+/// and `done` runs once the commit is settled either way.
 async fn commit_or_park<F, Fut>(
     policy: RetryPolicy,
-    _park_every: Duration,
-    op: F,
+    park_every: Duration,
+    mut op: F,
     done: impl FnOnce() + Send + 'static,
 ) -> Result<(), sqlx::Error>
 where
     F: FnMut() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<(), sqlx::Error>> + Send,
 {
-    let res = retry_for(policy, op).await;
-    if res.is_ok() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let first = retry_for(policy, &mut op).await;
+        let parked = matches!(&first, Err(e) if is_transient(e));
+        let _ = tx.send(first);
+        if parked {
+            let mut tries = 0u32;
+            loop {
+                tokio::time::sleep(park_every).await;
+                tries += 1;
+                match op().await {
+                    Ok(()) => {
+                        tracing::info!("budgets: a parked commit landed after {tries} more tries");
+                        break;
+                    }
+                    Err(e) if is_transient(&e) => {
+                        if tries.is_multiple_of(10) {
+                            tracing::warn!(
+                                "budgets: a parked commit still fails ({tries} tries): {e}"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("budgets: a parked commit failed for good: {e}");
+                        break;
+                    }
+                }
+            }
+        }
         done();
-    }
-    res
+    });
+    rx.await
+        .unwrap_or_else(|e| Err(sqlx::Error::Protocol(format!("budget commit task: {e}"))))
+}
+
+/// Renew a live hold: `expires_at = now() + ttl`. False when the hold is no longer active.
+async fn extend(
+    pool: &PgPool,
+    tenant: Uuid,
+    hold: Uuid,
+    ttl_secs: i32,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("select public.budget_extend_hold($1, $2, $3)")
+        .bind(tenant)
+        .bind(hold)
+        .bind(ttl_secs)
+        .fetch_one(pool)
+        .await
 }
 
 async fn commit(pool: &PgPool, tenant: Uuid, hold: Uuid, actual: f64) -> Result<(), sqlx::Error> {

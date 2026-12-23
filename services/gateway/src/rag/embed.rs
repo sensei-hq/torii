@@ -263,7 +263,7 @@ impl Embedder for EngineEmbedder {
             .map_err(|reason| RagError::Unavailable(reason.clone()))?;
 
         // 1. Budget (fail-closed, like every metered call): the caller's node, and a hold sized
-        //    from the chain model's own input price over a pessimistic token count.
+        //    from the chain model's own input price over the worst-case token count.
         let node = crate::budgets::resolve_node(&self.pool, caller.tenant, caller.subject)
             .await
             .map_err(budget_error)?;
@@ -396,11 +396,23 @@ fn budget_error(e: crate::budgets::BudgetError) -> RagError {
     }
 }
 
-/// The hold for embedding `texts` on `chain`: a pessimistic token count (a byte in three, plus
-/// one per text — above any tokenizer's real count for text) at the chain model's input price,
-/// plus its per-request fee. An unpriced model reserves the conservative worst case instead.
+/// Special tokens a tokenizer may add to one input (BOS/EOS and the like), on top of its text.
+const SPECIAL_TOKENS_PER_TEXT: u64 = 4;
+
+/// The most tokens `text` can cost on any tokenizer: one per byte plus its special tokens. Every
+/// token covers at least one byte — a byte-level BPE token, or a SentencePiece byte-fallback
+/// token — so no tokenizer's real count can exceed this. (A byte in three is the typical English
+/// count, not a bound: digits split one per token, and rare Unicode falls back to bytes.)
+fn max_tokens(text: &str) -> u64 {
+    text.len() as u64 + SPECIAL_TOKENS_PER_TEXT
+}
+
+/// The hold for embedding `texts` on `chain`: the worst-case token count ([`max_tokens`]) at the
+/// chain model's input price, plus its per-request fee. The hold bounds the charge, because
+/// commit adds the actual charge without a cap check: a hold below it would spend past a hard
+/// cap. An unpriced model reserves the conservative worst case instead.
 fn reserve_usd(chain: &EmbedChain, texts: &[String]) -> f64 {
-    let tokens: u64 = texts.iter().map(|t| t.len() as u64 / 3 + 1).sum();
+    let tokens: u64 = texts.iter().map(|t| max_tokens(t)).sum();
     match &chain.pricing {
         Some(p) => tokens as f64 / 1000.0 * p.input_per_1k + p.per_request.unwrap_or(0.0),
         None => crate::budgets::estimate(tokens.min(u32::MAX as u64) as u32, 0),

@@ -727,6 +727,45 @@ mod tests {
         );
     }
 
+    // The policy excluded the key-requiring router, and the rest of the chain could not serve
+    // (here a keyless router with no adapter on this instance): the tenant's remedy is still
+    // to connect a provider, not to wait out an outage.
+    #[tokio::test]
+    async fn a_policy_exclusion_reads_as_provider_not_connected_whatever_else_failed() {
+        let (gw, policy) = engine_with(&[CLOUD, LOCAL], vec![]).await;
+        let mut req = chat_request();
+        let excluded = policy.restrict(&mut req);
+
+        let err = execute_for_tenant(&gw, &req)
+            .await
+            .expect_err("nothing on the chain can serve");
+
+        assert!(excluded);
+        assert!(is_provider_not_connected(&err, excluded), "{err}");
+    }
+
+    // A tenant whose own credential was tried has connected a provider; that attempt failing is
+    // not a missing connection, even when the policy excluded another router.
+    #[tokio::test]
+    async fn a_failed_attempt_on_the_tenants_own_credential_is_not_provider_not_connected() {
+        let (gw, policy) = engine_with(
+            &[CLOUD, OTHER],
+            vec![Arc::new(AcceptsOnlyTenantKey { id: CLOUD.into() })],
+        )
+        .await;
+        let mut req = chat_request();
+        req.credentials
+            .insert(CLOUD.into(), "sk-not-accepted".into());
+        let excluded = policy.restrict(&mut req);
+
+        let err = execute_for_tenant(&gw, &req)
+            .await
+            .expect_err("the provider refuses the credential");
+
+        assert!(excluded);
+        assert!(!is_provider_not_connected(&err, excluded), "{err}");
+    }
+
     #[test]
     fn only_a_credential_shortfall_reads_as_provider_not_connected() {
         assert!(!is_provider_not_connected(

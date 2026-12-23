@@ -234,6 +234,8 @@ async fn main() -> anyhow::Result<()> {
 
     // O1: background audit → SIEM streamer (no-op until a `siem` notification_channel exists).
     siem::spawn(Arc::clone(&state));
+    // C3: background budget-period sweep (reserve/commit also roll periods over lazily).
+    budgets::spawn_period_sweep(Arc::clone(&state));
 
     // CORS: explicit method + header lists — wildcard is rejected by WKWebView/Safari
     let cors = CorsLayer::new()

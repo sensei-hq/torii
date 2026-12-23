@@ -8,8 +8,15 @@
 //! (`budget_reserve` locks the ancestor path FOR UPDATE) — a `hard` cap cannot be
 //! exceeded even under concurrency. **Fail-closed**: no resolvable node ⇒ deny.
 
+use std::time::Duration;
+
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use crate::state::SharedState;
+
+/// How often the background sweep rolls over budget periods that have ended.
+const PERIOD_SWEEP_TICK: Duration = Duration::from_secs(60);
 
 /// Conservative worst-case USD per output token for the pre-call reserve. Set above
 /// the priciest routed model so a `hard` cap can never be exceeded by
@@ -128,4 +135,32 @@ pub async fn release(pool: &PgPool, tenant: Uuid, hold: Uuid) -> Result<(), sqlx
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Roll over every budget node, across tenants, whose daily/weekly/monthly period has ended
+/// (`public.budget_roll_due`). Returns how many nodes started a new period.
+pub async fn roll_due_periods(pool: &PgPool) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar("select public.budget_roll_due(null)")
+        .fetch_one(pool)
+        .await
+}
+
+/// Spawn the background period sweep. Caps never depend on it — reserve and commit roll a node
+/// over themselves before they touch it — it only keeps idle nodes, and what the budget tree and
+/// analytics read from them, current.
+pub fn spawn_period_sweep(state: SharedState) {
+    tokio::spawn(async move {
+        tracing::info!(
+            "budgets: period sweep started (tick {}s)",
+            PERIOD_SWEEP_TICK.as_secs()
+        );
+        loop {
+            tokio::time::sleep(PERIOD_SWEEP_TICK).await;
+            match roll_due_periods(&state.pool).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("budgets: started a new period on {n} node(s)"),
+                Err(e) => tracing::warn!("budgets: period sweep error: {e}"),
+            }
+        }
+    });
 }

@@ -578,8 +578,8 @@ pub async fn get_request_trace(
     }
 }
 
-/// `GET /v1/budgets` — the tenant's budget tree (cap/spent/reserved per node) + its
-/// pending increase requests (capability `budget.read`).
+/// `GET /v1/budgets` — the tenant's budget tree (cap/spent/reserved and the current period
+/// window per node) + its pending increase requests (capability `budget.read`).
 pub async fn get_budgets(
     Extension(claims): Extension<Claims>,
     State(state): State<SharedState>,
@@ -611,14 +611,22 @@ pub async fn get_budgets(
     }
 }
 
-/// The tenant's budget tree nodes (cap/spent/reserved per node) for `GET /v1/budgets`.
+/// The tenant's budget tree nodes (cap/spent/reserved per node, and the current period window
+/// `[period_started_at, period_ends_at)`) for `GET /v1/budgets`. Nodes whose period has ended are
+/// rolled over first (`budget_roll_due`, which skips nodes a reserve holds — that reserve rolls them
+/// itself), so the tree never shows a closed period's spend as current.
 async fn tenant_budget_nodes(pool: &sqlx::PgPool, tenant: Uuid) -> sqlx::Result<Value> {
+    sqlx::query("select public.budget_roll_due($1)")
+        .bind(tenant)
+        .execute(pool)
+        .await?;
     sqlx::query_scalar(
         "select coalesce(json_agg(t order by t.kind), '[]'::json) from ( \
            select id, parent_id, kind, name, \
                   cap_amount::float8 as cap_amount, spent_amount::float8 as spent_amount, \
                   reserved_amount::float8 as reserved_amount, enforcement, period, \
-                  alert_threshold::float8 as alert_threshold, free_floor_enabled \
+                  alert_threshold::float8 as alert_threshold, free_floor_enabled, \
+                  period_started_at, period_ends_at \
              from governance.budget_tree_for_tenant where tenant_id = $1) t",
     )
     .bind(tenant)

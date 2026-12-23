@@ -102,6 +102,10 @@ pub(crate) struct ModelRow {
     pub cost_output_per_1k: f64,
     /// Per-request cost (nullable in the DB).
     pub cost_per_request: Option<f64>,
+    /// The primary endpoint's router runs on the local plane (`router_type = 'local'`).
+    pub router_is_local: bool,
+    /// The catalog declares the model free (`catalog.models.cost_band = 'free'`).
+    pub declared_free: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -183,15 +187,7 @@ pub(crate) fn build_models(rows: &[ModelRow]) -> HashMap<String, ModelConfig> {
                 capabilities,
                 context_window: m.context_window.unwrap_or(0).max(0) as u32,
                 max_output_tokens: m.max_output_tokens.unwrap_or(0).max(0) as u32,
-                pricing: Some(ModelPricing {
-                    input_per_1k: m.cost_input_per_1k,
-                    output_per_1k: m.cost_output_per_1k,
-                    per_request: m.cost_per_request,
-                    // catalog.model_endpoints carries no cached-input rate yet.
-                    cached_input_per_1k: None,
-                    // gateway v0.17.0: nor a cache-write rate — cache writes stay unpriced.
-                    cache_write_per_1k: None,
-                }),
+                pricing: pricing_of(m),
                 // MIG-2 (v0.4.6): model lineage for panel `distinct_by: family`.
                 // None ⇒ the model id is its own family (fine until panels are used).
                 family: None,
@@ -207,6 +203,29 @@ pub(crate) fn build_models(rows: &[ModelRow]) -> HashMap<String, ModelConfig> {
         );
     }
     models
+}
+
+/// The engine pricing for a model's primary endpoint. A cloud endpoint priced at zero on every
+/// component has no known price, so it is handed to the engine as unpriced — unknown, never
+/// free: a budgeted call skips it before dispatch instead of charging $0 for it. An explicit
+/// zero stands only where it is real: a local-plane endpoint, or a model the catalog declares
+/// free (`cost_band = 'free'`).
+fn pricing_of(m: &ModelRow) -> Option<ModelPricing> {
+    let priced = m.cost_input_per_1k > 0.0
+        || m.cost_output_per_1k > 0.0
+        || m.cost_per_request.is_some_and(|c| c > 0.0);
+    if !priced && !m.router_is_local && !m.declared_free {
+        return None;
+    }
+    Some(ModelPricing {
+        input_per_1k: m.cost_input_per_1k,
+        output_per_1k: m.cost_output_per_1k,
+        per_request: m.cost_per_request,
+        // catalog.model_endpoints carries no cached-input rate yet.
+        cached_input_per_1k: None,
+        // gateway v0.17.0: nor a cache-write rate — cache writes stay unpriced.
+        cache_write_per_1k: None,
+    })
 }
 
 /// Build the `chains` map from `catalog.chains` + `catalog.chain_models`.
@@ -321,10 +340,13 @@ pub async fn load_gateway_config(pool: &sqlx::PgPool) -> anyhow::Result<GatewayC
                 pe.router_model_id,
                 (pe.cost_per_input_token * 1000.0)::double precision AS cost_input_per_1k,
                 (pe.cost_per_output_token * 1000.0)::double precision AS cost_output_per_1k,
-                pe.cost_per_request::double precision AS cost_per_request
+                pe.cost_per_request::double precision AS cost_per_request,
+                pe.router_is_local,
+                (m.cost_band IS NOT DISTINCT FROM 'free') AS declared_free
          FROM catalog.models m
          JOIN LATERAL (
              SELECT r.name              AS router_name,
+                    (r.router_type = 'local') AS router_is_local,
                     me.router_model_id,
                     me.cost_per_input_token,
                     me.cost_per_output_token,
@@ -353,6 +375,8 @@ pub async fn load_gateway_config(pool: &sqlx::PgPool) -> anyhow::Result<GatewayC
             cost_input_per_1k: row.get("cost_input_per_1k"),
             cost_output_per_1k: row.get("cost_output_per_1k"),
             cost_per_request: row.get("cost_per_request"),
+            router_is_local: row.get("router_is_local"),
+            declared_free: row.get("declared_free"),
         })
         .collect();
 
@@ -549,6 +573,8 @@ mod tests {
             cost_input_per_1k: 3.0,
             cost_output_per_1k: 15.0,
             cost_per_request: None,
+            router_is_local: false,
+            declared_free: false,
         }
     }
 
@@ -617,6 +643,35 @@ mod tests {
         assert!(models["claude-sonnet-4-5"].pricing.is_none());
     }
 
+    /// A zero-priced cloud model the catalog declares free keeps its explicit zero price.
+    #[test]
+    fn a_zero_priced_cloud_model_declared_free_keeps_a_zero_price() {
+        let row = ModelRow {
+            cost_input_per_1k: 0.0,
+            cost_output_per_1k: 0.0,
+            cost_per_request: None,
+            declared_free: true,
+            ..claude_row()
+        };
+        let models = build_models(&[row]);
+        let p = models["claude-sonnet-4-5"].pricing.as_ref().unwrap();
+        assert_eq!((p.input_per_1k, p.output_per_1k), (0.0, 0.0));
+    }
+
+    /// A local model runs on the caller's own hardware: its zero price is a real price.
+    #[test]
+    fn a_zero_priced_local_model_keeps_a_zero_price() {
+        let row = ModelRow {
+            cost_input_per_1k: 0.0,
+            cost_output_per_1k: 0.0,
+            cost_per_request: None,
+            router_is_local: true,
+            ..claude_row()
+        };
+        let models = build_models(&[row]);
+        assert!(models["claude-sonnet-4-5"].pricing.is_some());
+    }
+
     /// A flat per-request price alone is a price.
     #[test]
     fn a_cloud_model_priced_only_per_request_stays_priced() {
@@ -643,6 +698,8 @@ mod tests {
             cost_input_per_1k: 2.5,
             cost_output_per_1k: 10.0,
             cost_per_request: None,
+            router_is_local: false,
+            declared_free: false,
         };
         let models = build_models(&[row]);
         assert_eq!(models["gpt-4o"].api_model_id.as_deref(), Some("gpt-4o"));

@@ -74,6 +74,7 @@ The reservation ledger that makes hard caps concurrency-safe. One row per in-fli
 | `created_at` / `settled_at` | timestamptz | reserve / commit\|release time |
 
 `reserved` holds older than a TTL (default **120 s**, ≥ max provider timeout) are swept to `expired` by a reaper and their `reserved_amount` released (defends against a crashed C1 leaking headroom).
+As built: holds expire at `expires_at` (reserve + 5 min). `budget_reserve` frees lapsed holds on its own path before the headroom check, and the gateway's background sweep calls `public.budget_expire_holds()` every 60 s. Both lock the path nodes in id order before the hold rows (`SKIP LOCKED`), so a hold being committed or released is never freed twice. A commit that arrives after its hold expired still records the spend (its reserve is not freed again). In C1 a hold is a guard: settles run on their own task, a hold dropped unsettled (client disconnect) is released, commits retry transient DB errors, and SIGTERM drains in-flight requests for a bounded time.
 
 ### 3.3 `public.inference_calls` (used — the single authoritative ledger)
 
@@ -146,7 +147,7 @@ pub enum BudgetError {
 }
 ```
 
-Idempotency: `reserve` is keyed on `idem` (the request/attempt id) via `budget_holds.idempotency_key`; a retried reserve returns the existing hold instead of double-holding. `commit`/`release` are idempotent on `hold_id` (no-op if already settled).
+Idempotency: `reserve` is keyed on `idem` (the request/attempt id) via `budget_holds.idempotency_key`; a retried reserve returns the existing hold instead of double-holding. `commit`/`release` are idempotent on `hold_id` (no-op if already settled; a commit on an `expired` hold records the spend once).
 
 ### 4.2 HTTP — C1 domain RPCs (gateway-mediated writes, DECISIONS §2 W1)
 

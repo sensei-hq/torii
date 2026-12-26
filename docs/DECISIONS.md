@@ -193,14 +193,17 @@ genuinely-open / deviation items resolved:
    model for **both Seiki (admin) and Torii (desktop)**:
    - **Magic link (passwordless email) is PRIMARY** — the default sign-in *and* the **registration /
      new-account shape**. This is the front-and-centre path.
-   - **Email + password is a SUPPORTED secondary** — a user may **set / reset a password** (Supabase
-     reset-password email) and **sign in with email + password**. It is a first-class, blessed option,
-     not a shortcut. Rationale: password login is a legitimate convenience for returning users and
-     reset is a table-stakes recovery path; passwordless-only over-constrained the product.
+   - **Email + password is a SUPPORTED secondary** — a user may **set a password at registration**
+     and **sign in with email + password**. It is a first-class, blessed option, not a shortcut.
+     Rationale: password login is a legitimate convenience for returning users; passwordless-only
+     over-constrained the product. **There is no password-reset/recovery flow in v1** (verified
+     against Seiki code 2026-12-26 — no reset route/UI; see §13 (h)). Recovery is magic-link
+     sign-in; a reset flow is a post-v1 candidate.
    - **GitHub / Google OAuth** via the `torii://` deep link (§9) stays **optional**.
-   **Remaining reconcile delta:** Seiki already implements this (magic-link primary + reveal-password +
-   reset). **Torii desktop is password-ONLY today (no magic-link)** — add magic-link as primary + the
-   register shape + a reset-password path (Torii WS-5 auth-polish). Not a v1-ship blocker on its own.
+   **Remaining reconcile delta:** Seiki already implements this (magic-link primary + reveal-password;
+   **no reset flow** — §13 (h)). **Torii desktop is password-ONLY today (no magic-link)** — add
+   magic-link as primary + the register shape (Torii WS-5 auth-polish; no reset path ships in v1).
+   Not a v1-ship blocker on its own.
 3. **API keys / service accounts = the Organization screen** (confirms §1.2; overrides the mockup's
    separate `view-apikeys.jsx`). The build placed "API identities" inside Connections — **move it to
    Organization** (identity + roles + keys in one home); Connections stays pure outbound provider
@@ -314,3 +317,30 @@ The rest of §3a's v1 retrieval stack is unchanged by this ruling.
 - **Production must never silently fall back to the operator's env provider keys**
   (`services/gateway/src/keys.rs`, `api_key_env`). A tenant with no BYOK key and no allowance
   left gets a clear refusal, not a call billed to the operator.
+
+## 13. Amendments — 2026-12-26 (#176 rulings)
+
+Ruled 2026-12-26 (full-auto run to 1.0.0; see `docs/plans/v1.0-1.0-plan.md`).
+Where an earlier section disagrees, this section wins.
+
+**(d) DLP masking toggle.** Tenant admins **may** switch DLP masking off for their tenant
+(the workspace setting behind `masking_enabled` in `routes/chat.rs`), audited in the
+governance audit log. Mandatory floor: secrets-pattern redaction always applies and cannot
+be disabled. Default remains on.
+
+**(g) Desktop release.** macOS-first. Signing/notarization custody = the `sensei-hq` org
+secrets (`APPLE_*`), consumed by a tag-triggered release workflow mirroring sensei's
+`release.yml` tauri-action job; local verification uses the legacy `.p12` pair in
+`~/Developer/sensei-hq/.env` (values never committed). Windows ships **unsigned NSIS**
+(sensei parity) until a Windows signing cert exists. The signed desktop release lands in
+**1.0.1** (#73); 1.0.0's desktop is functional, unsigned/internal.
+
+**(h) Password reset — correction.** §10.2 previously claimed Seiki implements password
+reset. Verified 2026-12-26 against Seiki code (no reset route, UI, or symbols): it does
+not. §10.2 is corrected above. Recovery in v1 = magic-link sign-in; a reset flow is a
+post-v1 candidate.
+
+**(i) Templates.** Templates move to **v1.x** (P2); they are not on the v1 screen list.
+
+**Invite-only 1.0.** Self-serve org signup is v1.x; 1.0 orgs join by invite (#69).
+§12 (c)'s $0 platform allowance stands until a trial amount is set (post-v1 decision).

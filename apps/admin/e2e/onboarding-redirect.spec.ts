@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+
+import { adminEnv } from './helpers'
 
 // A user with no organization must land on /onboarding, whichever way they signed in.
 //
@@ -13,21 +13,6 @@ import { resolve } from 'node:path'
 //
 // Fail-closed, so never a security hole — but it is the first thing a new user sees, and the
 // destination logic already existed one route away.
-
-/** The admin app's own env — the anon key is public by design (it is shipped to the browser). */
-function adminEnv(): Record<string, string> {
-	const raw = readFileSync(resolve(import.meta.dirname, '..', '.env'), 'utf8')
-	return Object.fromEntries(
-		raw
-			.split('\n')
-			.map((l) => l.trim())
-			.filter((l) => l && !l.startsWith('#') && l.includes('='))
-			.map((l) => {
-				const i = l.indexOf('=')
-				return [l.slice(0, i).trim(), l.slice(i + 1).trim()]
-			})
-	)
-}
 
 // A FIXED address at an RFC 2606 reserved domain, for two reasons:
 //   · `.invalid` can never be a real domain, so core.assign_tenant_by_domain() — which

@@ -44,8 +44,17 @@ pub struct AppState {
     /// key-rotation (kid miss). Updated in-place by the auth middleware.
     pub jwks: RwLock<JwkSet>,
     /// F3 per-tenant BYOK credential cache. `None` vault ⇒ BYOK disabled (no KEK) —
-    /// `get` returns an empty map and the engine uses the platform/env keys.
+    /// `get` returns an empty map, so tenants are served only on keyless and operator-allowed
+    /// routers (see `router_policy`).
     pub tenant_keys: TenantKeyCache,
+    /// Whether tenant credentials are enabled on this instance (a KEK resolved at boot). Off,
+    /// `tenant_keys` holds no vault and a tenant's connected providers cannot be used.
+    pub byok_enabled: bool,
+    /// Which routers a tenant may be served on only with a credential of its own (the
+    /// operator-key allowance, `crate::keys`). Applied per request by `inject_tenant_credentials`.
+    pub router_policy: crate::keys::TenantRouterPolicy,
+    /// What `POST /rpc/orgs/create` seeds a new self-serve org with (`crate::allowance`).
+    pub new_org: crate::allowance::NewOrgDefaults,
     /// C5 RAG · object storage for document originals + derived artifacts (signed upload/download).
     pub object_store: Arc<dyn crate::rag::storage::ObjectStore>,
     /// C5 RAG · ingestion orchestrator (parse → redact-at-rest → chunk → embed → index), spawned
@@ -66,12 +75,17 @@ pub type SharedState = Arc<AppState>;
 /// - **dev / anything else** — a base64 env KEK (`TORII_KEK`).
 ///
 /// Any failure (missing/invalid KEK, unreadable vault secret) disables BYOK without failing
-/// startup: the cache is built with no vault so platform/env keys still serve — a bad BYOK setup
-/// never denies inference.
-pub async fn build_tenant_key_cache(pool: PgPool) -> TenantKeyCache {
+/// startup: the cache is built with no vault, so keyless and operator-allowed routers still serve
+/// and every other router answers "credential service unavailable". Returns the cache and whether
+/// BYOK is enabled.
+pub async fn build_tenant_key_cache(pool: PgPool) -> (TenantKeyCache, bool) {
     let env = std::env::var("TORII_ENV").unwrap_or_else(|_| "dev".to_string());
     let kek = resolve_kek(&pool, &env).await;
-    TenantKeyCache::new(kek.map(|k| Vault::new(k, PostgresVaultStore::new(pool))))
+    let enabled = kek.is_some();
+    (
+        TenantKeyCache::new(kek.map(|k| Vault::new(k, PostgresVaultStore::new(pool)))),
+        enabled,
+    )
 }
 
 /// Resolve the KEK provider for the deployment, or `None` (BYOK disabled) on any failure.
@@ -101,6 +115,52 @@ async fn resolve_kek(pool: &PgPool, env: &str) -> Option<GatewayKek> {
             }
         }
     }
+}
+
+/// A state over `pool` and `gateway` with the given credential setup — the one way tests build
+/// an [`AppState`]. Ingestion and retrieval point at nothing reachable.
+#[cfg(test)]
+pub(crate) fn test_state(
+    pool: PgPool,
+    gateway: Arc<Gateway>,
+    router_policy: crate::keys::TenantRouterPolicy,
+    tenant_keys: TenantKeyCache,
+    byok_enabled: bool,
+) -> SharedState {
+    let embedder: Arc<dyn crate::rag::embed::Embedder> =
+        Arc::new(crate::rag::embed::EngineEmbedder::new(
+            gateway.clone(),
+            "embedding".into(),
+            router_policy.operator_served(),
+        ));
+    let object_store: Arc<dyn crate::rag::storage::ObjectStore> = Arc::new(
+        crate::rag::storage::SupabaseStorage::new("http://127.0.0.1:1", "", "documents"),
+    );
+    let ingestor = Arc::new(crate::rag::ingest::Ingestor {
+        pool: pool.clone(),
+        store: crate::rag::store::DocStore::new(pool.clone()),
+        storage: object_store.clone(),
+        parser: Arc::new(crate::rag::parse::DefaultParser),
+        chunker: Arc::new(crate::rag::chunk::StructuralChunker),
+        embedder: embedder.clone(),
+        redactor: crate::redact::Redactor,
+        embed_model: "mxbai-embed-large".into(),
+    });
+    let retriever: Arc<dyn crate::rag::retrieve::RetrievalEngine> = Arc::new(
+        crate::rag::retrieve::HybridRetriever::new(pool.clone(), embedder),
+    );
+    Arc::new(AppState {
+        pool,
+        gateway,
+        jwks: RwLock::new(JwkSet { keys: Vec::new() }),
+        tenant_keys,
+        byok_enabled,
+        router_policy,
+        new_org: Default::default(),
+        object_store,
+        ingestor,
+        retriever,
+    })
 }
 
 #[cfg(test)]

@@ -1587,7 +1587,8 @@ async fn insert_tenant_dedup_slug(
 
 /// `POST /rpc/orgs/create` — self-service org creation for a TENANT-LESS caller (no capability
 /// gate). One transaction: create the tenant, make the caller its `owner`, seed the fail-closed
-/// budget org-root, bump claims_version. Rejects a caller who already has a tenant.
+/// budget org-root with the operator's finite default cap and the org's platform allowance
+/// (`state.new_org`, DECISIONS §12 (c)), bump claims_version. Rejects a caller who already has a tenant.
 pub async fn orgs_create(
     Extension(claims): Extension<Claims>,
     State(state): State<SharedState>,
@@ -1666,7 +1667,8 @@ pub async fn orgs_create(
         .execute(&mut *tx)
         .await?;
         // §D Phase 5: seed the org tree root — unit_levels (0-4) + org_units root (level 0) + its
-        // uncapped hard governance.nodes cap (id == org_unit_id, DC-1). Fail-closed C1 needs this root.
+        // hard governance.nodes cap (id == org_unit_id, DC-1). Fail-closed C1 needs this root. The
+        // cap is finite — the operator's new-org default — never NULL (uncapped).
         sqlx::query(
             "insert into core.unit_levels (tenant_id, level, label) \
              select $1, v.level, v.label \
@@ -1686,10 +1688,22 @@ pub async fn orgs_create(
         .await?;
         sqlx::query(
             "insert into governance.nodes (tenant_id, id, org_unit_id, cap_amount, enforcement, modified_by) \
-             values ($1, $2, $2, null, 'hard', $3)",
+             values ($1, $2, $2, $3::numeric, 'hard', $4)",
         )
         .bind(tenant)
         .bind(org_unit)
+        .bind(state.new_org.root_cap_usd)
+        .bind(actor.to_string())
+        .execute(&mut *tx)
+        .await?;
+        // §12 (c): the org's platform allowance — what it may spend on the operator's provider
+        // keys — starts at the operator's trial amount ($0 by default).
+        sqlx::query(
+            "insert into governance.platform_allowances (tenant_id, amount, modified_by) \
+             values ($1, $2::numeric, $3)",
+        )
+        .bind(tenant)
+        .bind(state.new_org.platform_allowance_usd)
         .bind(actor.to_string())
         .execute(&mut *tx)
         .await?;
@@ -1711,6 +1725,168 @@ pub async fn orgs_create(
 
     audit(&state, tenant, actor, "org.created", "tenant", Some(tenant)).await;
     (StatusCode::OK, Json(json!({ "tenant_id": tenant }))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AllowanceTarget {
+    pub tenant_id: Uuid,
+}
+
+/// The operator preamble for platform-level RPCs: the caller holds `capability` in the
+/// **platform** tenant (`core.tenants.is_platform`). A tenant's own staff — whatever they hold in
+/// their own org — get 403. Fail-closed: a lookup error is a 403 too. Returns the operator's id.
+async fn authorize_operator(
+    state: &SharedState,
+    claims: &Claims,
+    capability: &str,
+) -> Result<Uuid, Box<Response>> {
+    let (caller_tenant, actor) = authorize(state, claims, capability).await?;
+    let is_platform: bool = sqlx::query_scalar(
+        "select coalesce((select is_platform from core.tenants where id = $1), false)",
+    )
+    .bind(caller_tenant)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(false);
+    if !is_platform {
+        return Err(Box::new(
+            (StatusCode::FORBIDDEN, "operator only").into_response(),
+        ));
+    }
+    Ok(actor)
+}
+
+/// A tenant's platform allowance as the operator sees it, or `None` when the tenant does not
+/// exist. A tenant without an allowance row reads as $0.
+async fn read_allowance(
+    pool: &sqlx::PgPool,
+    tenant: Uuid,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    let row: Option<(f64, f64, f64)> = sqlx::query_as(
+        "select coalesce(a.amount, 0)::float8, coalesce(a.spent_amount, 0)::float8, \
+                coalesce(a.reserved_amount, 0)::float8 \
+           from core.tenants t \
+           left join governance.platform_allowances a on a.tenant_id = t.id \
+          where t.id = $1",
+    )
+    .bind(tenant)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(amount, spent, reserved)| {
+        json!({
+            "tenant_id": tenant,
+            "amount": amount,
+            "spent": spent,
+            "reserved": reserved,
+            "remaining": (amount - spent - reserved).max(0.0),
+        })
+    }))
+}
+
+/// `POST /rpc/platform/allowances/get` — the operator's view of a tenant's platform allowance
+/// (DECISIONS §12 (c)): amount, spent, reserved and remaining, in USD. Operator only
+/// ([`authorize_operator`], `budget.write`).
+pub async fn platform_allowance_get(
+    Extension(claims): Extension<Claims>,
+    State(state): State<SharedState>,
+    Json(body): Json<AllowanceTarget>,
+) -> Response {
+    if let Err(resp) = authorize_operator(&state, &claims, "budget.write").await {
+        return *resp;
+    }
+    match read_allowance(&state.pool, body.tenant_id).await {
+        Ok(Some(view)) => (StatusCode::OK, Json(view)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no such tenant").into_response(),
+        Err(e) => {
+            tracing::error!("platform_allowance_get: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SetAllowance {
+    pub tenant_id: Uuid,
+    pub amount: f64,
+    /// Release every in-flight hold on the allowance (`reserved_amount` to 0), for holds left
+    /// by calls that never settled (a gateway that stopped mid-call). A call still running
+    /// settles against what is left, never below 0. Default false.
+    #[serde(default)]
+    pub release_holds: bool,
+}
+
+/// `POST /rpc/platform/allowances/set` — the operator sets a tenant's platform allowance, in USD
+/// (DECISIONS §12 (c)), and with `release_holds` releases its in-flight holds. Spend already
+/// recorded is kept, so lowering the amount below it leaves nothing remaining. Audited in the
+/// tenant (`platform.allowance.set`, with the new and previous amounts, and the amount released
+/// when holds were released). Operator only ([`authorize_operator`], `budget.write`).
+pub async fn platform_allowance_set(
+    Extension(claims): Extension<Claims>,
+    State(state): State<SharedState>,
+    Json(body): Json<SetAllowance>,
+) -> Response {
+    let actor = match authorize_operator(&state, &claims, "budget.write").await {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    };
+    if !body.amount.is_finite() || body.amount < 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "amount must be a finite, non-negative USD amount",
+        )
+            .into_response();
+    }
+    let (previous, reserved) = match read_allowance(&state.pool, body.tenant_id).await {
+        Ok(Some(view)) => (
+            view["amount"].as_f64().unwrap_or(0.0),
+            view["reserved"].as_f64().unwrap_or(0.0),
+        ),
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such tenant").into_response(),
+        Err(e) => {
+            tracing::error!("platform_allowance_set: read: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+        }
+    };
+    let write = sqlx::query(
+        "insert into governance.platform_allowances (tenant_id, amount, modified_by) \
+         values ($1, $2::numeric, $3) \
+         on conflict (tenant_id) do update set \
+           amount = excluded.amount, \
+           reserved_amount = case when $4 then 0 else platform_allowances.reserved_amount end, \
+           modified_at = now(), modified_by = excluded.modified_by",
+    )
+    .bind(body.tenant_id)
+    .bind(body.amount)
+    .bind(actor.to_string())
+    .bind(body.release_holds)
+    .execute(&state.pool)
+    .await;
+    if let Err(e) = write {
+        tracing::error!("platform_allowance_set: {e}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+    }
+    let mut data = json!({ "amount": body.amount, "previous": previous });
+    if body.release_holds {
+        data["released"] = json!(reserved);
+    }
+    audit_data(
+        &state,
+        body.tenant_id,
+        Some(actor),
+        "platform.allowance.set",
+        "tenant",
+        Some(body.tenant_id),
+        data,
+    )
+    .await;
+    match read_allowance(&state.pool, body.tenant_id).await {
+        Ok(Some(view)) => (StatusCode::OK, Json(view)).into_response(),
+        _ => (
+            StatusCode::OK,
+            Json(json!({ "tenant_id": body.tenant_id, "amount": body.amount })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1866,20 +2042,43 @@ pub(crate) async fn audit(
     target_type: &str,
     target_id: Option<Uuid>,
 ) {
+    audit_data(
+        state,
+        tenant,
+        Some(actor),
+        action,
+        target_type,
+        target_id,
+        json!({}),
+    )
+    .await;
+}
+
+/// [`audit`] with the event's `data` and an optional actor (`None` = system).
+pub(crate) async fn audit_data(
+    state: &SharedState,
+    tenant: Uuid,
+    actor: Option<Uuid>,
+    action: &str,
+    target_type: &str,
+    target_id: Option<Uuid>,
+    data: serde_json::Value,
+) {
     if let Err(e) = sqlx::query(
-        "insert into audit.audit_events (tenant_id, actor_id, action, target_type, target_id) \
-         values ($1, $2, $3, $4, $5)",
+        "insert into audit.audit_events (tenant_id, actor_id, action, target_type, target_id, data) \
+         values ($1, $2, $3, $4, $5, $6)",
     )
     .bind(tenant)
     .bind(actor)
     .bind(action)
     .bind(target_type)
     .bind(target_id)
+    .bind(data)
     .execute(&state.pool)
     .await
     {
         tracing::error!(
-            %actor, action, %tenant, error = %e,
+            ?actor, action, %tenant, error = %e,
             "AUDIT WRITE FAILED — privileged mutation committed without its audit row"
         );
     }
@@ -3058,5 +3257,389 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    /// A state over the test database with an empty engine (no router can serve).
+    fn db_state(pool: PgPool) -> crate::state::SharedState {
+        use gateway::adapters::AdapterRegistry;
+        use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+        let gateway = std::sync::Arc::new(gateway::Gateway::new(
+            Default::default(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        ));
+        crate::state::test_state(
+            pool,
+            gateway,
+            crate::keys::TenantRouterPolicy::default(),
+            crate::state::TenantKeyCache::new(None),
+            false,
+        )
+    }
+
+    /// Claims for a tenant-less caller `sub` — someone who has signed up but not onboarded.
+    fn new_user_claims(sub: Uuid) -> crate::auth::Claims {
+        crate::auth::Claims {
+            sub: sub.to_string(),
+            tenant_id: None,
+            role_ids: Vec::new(),
+            claims_version: 0,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        }
+    }
+
+    /// Onboard `actor` through the real `/rpc/orgs/create` handler; returns the new tenant.
+    async fn create_org(state: &crate::state::SharedState, actor: Uuid) -> Uuid {
+        use axum::extract::{Json, State};
+        use axum::Extension;
+        sqlx::query("insert into core.profiles (id) values ($1)")
+            .bind(actor)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let res = super::orgs_create(
+            Extension(new_user_claims(actor)),
+            State(state.clone()),
+            Json(super::CreateOrg {
+                name: format!("Allowance Org {actor}"),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        sqlx::query_scalar("select tenant_id from core.memberships where profile_id = $1")
+            .bind(actor)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Remove an org created by [`create_org`] and its owner. The org's audit rows are
+    /// append-only, so they are removed with triggers off (superuser test role).
+    async fn drop_org(pool: &PgPool, tenant: Uuid, actor: Uuid) {
+        let mut tx = pool.begin().await.unwrap();
+        // Only the append-only audit rows need triggers off; everything else is deleted with
+        // them on, so the foreign-key cascades still run.
+        for sql in [
+            "set local session_replication_role = replica",
+            "delete from audit.audit_events where tenant_id = $1",
+            "set local session_replication_role = origin",
+        ] {
+            let q = sqlx::query(sql);
+            let q = if sql.contains("$1") {
+                q.bind(tenant)
+            } else {
+                q
+            };
+            q.execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query("delete from core.profiles where id=$1")
+            .bind(actor)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("delete from core.tenants where id=$1")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// A self-serve org starts on a finite hard cap at its root, never an uncapped one. With no
+    /// operator setting the cap is $0.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn a_new_org_starts_with_a_finite_root_budget() {
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let actor = Uuid::new_v4();
+        let tenant = create_org(&state, actor).await;
+
+        let (cap, enforcement): (Option<f64>, String) = sqlx::query_as(
+            "select n.cap_amount::float8, n.enforcement::text from governance.nodes n \
+               join core.org_units ou on ou.tenant_id = n.tenant_id and ou.id = n.org_unit_id \
+              where n.tenant_id = $1 and ou.parent_id is null",
+        )
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        drop_org(&pool, tenant, actor).await;
+
+        assert_eq!(enforcement, "hard");
+        assert_eq!(
+            cap,
+            Some(0.0),
+            "the root cap must be finite ($0 by default)"
+        );
+    }
+
+    /// A self-serve org starts with a platform allowance — what it may spend on the operator's
+    /// provider keys — of $0 unless the operator sets a trial amount.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn a_new_org_starts_with_a_zero_platform_allowance() {
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let actor = Uuid::new_v4();
+        let tenant = create_org(&state, actor).await;
+
+        let allowance: Result<(f64, f64), sqlx::Error> = sqlx::query_as(
+            "select amount::float8, spent_amount::float8 from governance.platform_allowances \
+              where tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await;
+        drop_org(&pool, tenant, actor).await;
+
+        let (amount, spent) = allowance.expect("the new org must have a platform allowance row");
+        assert_eq!(amount, 0.0);
+        assert_eq!(spent, 0.0);
+    }
+
+    /// An operator: a member of the platform tenant holding `budget.write` (the shared `admin`
+    /// role). Returns their claims.
+    async fn operator(pool: &PgPool) -> crate::auth::Claims {
+        let actor = Uuid::new_v4();
+        let platform: Uuid =
+            sqlx::query_scalar("select id from core.tenants where is_platform limit 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let admin: Uuid =
+            sqlx::query_scalar("select id from core.roles where tenant_id is null and key='admin'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        sqlx::query("insert into core.profiles (id) values ($1)")
+            .bind(actor)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into core.memberships (profile_id,tenant_id,assigned_by) values ($1,$2,'test')",
+        )
+        .bind(actor)
+        .bind(platform)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("insert into core.profile_roles (tenant_id,profile_id,role_id,assigned_by) values ($1,$2,$3,'test')")
+            .bind(platform).bind(actor).bind(admin).execute(pool).await.unwrap();
+        crate::auth::Claims {
+            tenant_id: Some(platform),
+            role_ids: vec![admin],
+            ..new_user_claims(actor)
+        }
+    }
+
+    /// Claims for the owner `actor` of `tenant`, as issued after onboarding.
+    async fn owner_claims(pool: &PgPool, tenant: Uuid, actor: Uuid) -> crate::auth::Claims {
+        let owner: Uuid =
+            sqlx::query_scalar("select id from core.roles where tenant_id is null and key='owner'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        crate::auth::Claims {
+            tenant_id: Some(tenant),
+            role_ids: vec![owner],
+            claims_version: 1,
+            ..new_user_claims(actor)
+        }
+    }
+
+    async fn call(res: axum::response::Response) -> (axum::http::StatusCode, serde_json::Value) {
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// The operator views and adjusts a tenant's platform allowance; each change is recorded in
+    /// that tenant's audit log with the new and previous amounts. An amount that is not a
+    /// finite, non-negative number is refused.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn the_operator_views_and_adjusts_a_tenant_platform_allowance() {
+        use axum::extract::{Json, State};
+        use axum::http::StatusCode;
+        use axum::Extension;
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let owner = Uuid::new_v4();
+        let tenant = create_org(&state, owner).await;
+        let op = operator(&pool).await;
+
+        let set = call(
+            super::platform_allowance_set(
+                Extension(op.clone()),
+                State(state.clone()),
+                Json(super::SetAllowance {
+                    tenant_id: tenant,
+                    amount: 5.0,
+                    release_holds: false,
+                }),
+            )
+            .await,
+        )
+        .await;
+        let negative = call(
+            super::platform_allowance_set(
+                Extension(op.clone()),
+                State(state.clone()),
+                Json(super::SetAllowance {
+                    tenant_id: tenant,
+                    amount: -1.0,
+                    release_holds: false,
+                }),
+            )
+            .await,
+        )
+        .await;
+        let viewed = call(
+            super::platform_allowance_get(
+                Extension(op.clone()),
+                State(state.clone()),
+                Json(super::AllowanceTarget { tenant_id: tenant }),
+            )
+            .await,
+        )
+        .await;
+        let audited: Vec<(Option<Uuid>, serde_json::Value)> = sqlx::query_as(
+            "select actor_id, data from audit.audit_events \
+              where tenant_id = $1 and action = 'platform.allowance.set'",
+        )
+        .bind(tenant)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        drop_org(&pool, tenant, owner).await;
+        sqlx::query("delete from core.profiles where id = $1")
+            .bind(Uuid::parse_str(&op.sub).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(set.0, StatusCode::OK, "{}", set.1);
+        assert_eq!(set.1["amount"], 5.0);
+        assert_eq!(negative.0, StatusCode::BAD_REQUEST);
+        assert_eq!(viewed.0, StatusCode::OK, "{}", viewed.1);
+        assert_eq!(viewed.1["tenant_id"], tenant.to_string());
+        assert_eq!(viewed.1["amount"], 5.0);
+        assert_eq!(viewed.1["spent"], 0.0);
+        assert_eq!(viewed.1["remaining"], 5.0);
+        assert_eq!(audited.len(), 1, "one audit row per change: {audited:?}");
+        assert_eq!(audited[0].0, Some(Uuid::parse_str(&op.sub).unwrap()));
+        assert_eq!(audited[0].1["amount"], 5.0);
+        assert_eq!(audited[0].1["previous"], 0.0);
+    }
+
+    /// A tenant's own owner — who holds `budget.write` in their org — cannot view or raise
+    /// their platform allowance: only the operator can.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn only_the_operator_changes_a_platform_allowance() {
+        use axum::extract::{Json, State};
+        use axum::http::StatusCode;
+        use axum::Extension;
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let owner = Uuid::new_v4();
+        let tenant = create_org(&state, owner).await;
+        let claims = owner_claims(&pool, tenant, owner).await;
+
+        let set = super::platform_allowance_set(
+            Extension(claims.clone()),
+            State(state.clone()),
+            Json(super::SetAllowance {
+                tenant_id: tenant,
+                amount: 1000.0,
+                release_holds: false,
+            }),
+        )
+        .await
+        .status();
+        let get = super::platform_allowance_get(
+            Extension(claims),
+            State(state.clone()),
+            Json(super::AllowanceTarget { tenant_id: tenant }),
+        )
+        .await
+        .status();
+        let amount: f64 = sqlx::query_scalar(
+            "select amount::float8 from governance.platform_allowances where tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        drop_org(&pool, tenant, owner).await;
+
+        assert_eq!(set, StatusCode::FORBIDDEN);
+        assert_eq!(get, StatusCode::FORBIDDEN);
+        assert_eq!(amount, 0.0);
+    }
+
+    /// The operator can release a tenant's in-flight allowance holds, so a hold left by a
+    /// call that never settled does not keep the allowance short. The release is audited.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn the_operator_releases_a_tenant_stuck_allowance_holds() {
+        use axum::extract::{Json, State};
+        use axum::http::StatusCode;
+        use axum::Extension;
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let owner = Uuid::new_v4();
+        let tenant = create_org(&state, owner).await;
+        let op = operator(&pool).await;
+        sqlx::query(
+            "update governance.platform_allowances \
+                set amount = 5, spent_amount = 1, reserved_amount = 2 where tenant_id = $1",
+        )
+        .bind(tenant)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let body: super::SetAllowance = serde_json::from_value(serde_json::json!({
+            "tenant_id": tenant,
+            "amount": 5.0,
+            "release_holds": true,
+        }))
+        .unwrap();
+        let set = call(
+            super::platform_allowance_set(Extension(op.clone()), State(state.clone()), Json(body))
+                .await,
+        )
+        .await;
+        let audited: Vec<serde_json::Value> = sqlx::query_scalar(
+            "select data from audit.audit_events \
+              where tenant_id = $1 and action = 'platform.allowance.set'",
+        )
+        .bind(tenant)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        drop_org(&pool, tenant, owner).await;
+        sqlx::query("delete from core.profiles where id = $1")
+            .bind(Uuid::parse_str(&op.sub).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(set.0, StatusCode::OK, "{}", set.1);
+        assert_eq!(set.1["reserved"], 0.0, "{}", set.1);
+        assert_eq!(set.1["spent"], 1.0, "spend already recorded is kept");
+        assert_eq!(set.1["remaining"], 4.0);
+        assert_eq!(audited.len(), 1, "{audited:?}");
+        assert_eq!(audited[0]["released"], 2.0, "{audited:?}");
     }
 }

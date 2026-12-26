@@ -25,7 +25,9 @@ kill_timeout = '30s'
   force_https = true
   auto_stop_machines = 'suspend'
   auto_start_machines = true
-  min_machines_running = 0
+  # AG-11 (#48): never scale to zero — paused runs' wakes and the gateway's own
+  # tick-after-answer path must not strand behind a suspended machine.
+  min_machines_running = 1
 
   [http_service.concurrency]
     type = 'requests'

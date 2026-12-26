@@ -65,8 +65,13 @@ tools = { path = "../../crates/tools" }
 # TM-8: torii's shared data layer — the catalog -> GatewayConfig loader the API and the CLI
 # both use (one implementation, one gateway version).
 torii-core = { path = "../../crates/core" }
+# AG-16 (#51): the HTTP run API drives torii-core's scheduler construction, so the engine
+# crates are direct deps here too — same v0.18.0 pins as torii-core (TM-8a: one version).
+orchestrator = { package = "sensei-orchestrator", git = "https://github.com/sensei-hq/gateway", tag = "v0.18.0" }
+orchestrator-core = { package = "sensei-orchestrator-core", git = "https://github.com/sensei-hq/gateway", tag = "v0.18.0" }
+orchestrator-store = { package = "sensei-orchestrator-store", git = "https://github.com/sensei-hq/gateway", tag = "v0.18.0" }
 # V5: shared BYOK credential vault (envelope crypto / KEK / store / Vault / TenantKeyCache).
-# `sqlx` = the Postgres store adapter. Aliased to `vault`; dev resolves via the workspace [patch].
+# `sqlx` = the Postgres store adapter. Aliased to `vault`; sibling dev: `make dev-patch` (#74).
 vault = { package = "sensei-vault", git = "https://github.com/sensei-hq/gateway", tag = "v0.18.0", features = ["sqlx"] }
 # DB auto-provision on startup: dbd deploy (fetch schema from a GitHub ref → apply + import +
 # RLS policies) via the dbd-core library — same as the sensei daemon. `deploy` is a default feature.

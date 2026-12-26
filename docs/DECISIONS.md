@@ -292,6 +292,11 @@ marked amended. The v1 minimum is:
 - #48 — always-on workers: at least one per tenant, never scaled to zero while runs are due.
 - #52 — the torii desktop run screens over that API (a subset of #52).
 
+*Implemented 2026-12-26 (AG-16):* #47 shipped in gateway v0.17.0 (torii#199 authorization
+wiring); #51 shipped as the HTTP run API over `torii_core::scheduler_boot` (submit as caller,
+SSE events, cancel, HITL decide/signal/answer, registry publish); #48 shipped as always-on
+per-tenant workers (`fly.worker.toml`, gateway app `min_machines_running = 1`).
+
 Moved to **v1.x**: #50 (seiki drafts, versions and publishing) and the seiki registry, tool and
 binding editors (the seiki half of #52).
 

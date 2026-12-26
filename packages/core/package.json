@@ -14,10 +14,10 @@
     "check": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@kavach/adapter-supabase": "^1.0.2",
-    "@kavach/sentry": "^1.0.2",
+    "@kavach/adapter-supabase": "^1.4.0",
+    "@kavach/sentry": "^1.4.0",
     "@supabase/supabase-js": "^2.112.3",
-    "kavach": "^1.0.2",
+    "kavach": "^1.4.0",
     "zod": "^3.25.76"
   },
   "devDependencies": {

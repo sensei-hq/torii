@@ -13,19 +13,18 @@
     "test:e2e": "playwright test --config e2e/playwright.config.ts --project=tauri"
   },
   "dependencies": {
-    "@kavach/adapter-supabase": "link:@kavach/adapter-supabase",
-    "@kavach/sentry": "link:@kavach/sentry",
-    "@kavach/ui": "link:@kavach/ui",
-    "@rokkit/actions": "link:@rokkit/actions",
-    "@rokkit/app": "link:@rokkit/app",
-    "@rokkit/states": "link:@rokkit/states",
-    "@rokkit/ui": "link:@rokkit/ui",
-    "@rokkit/unocss": "link:@rokkit/unocss",
+    "@kavach/adapter-supabase": "^1.4.0",
+    "@kavach/sentry": "^1.4.0",
+    "@rokkit/actions": "^1.16.5",
+    "@rokkit/app": "^1.16.5",
+    "@rokkit/states": "^1.16.5",
+    "@rokkit/ui": "^1.16.5",
+    "@rokkit/unocss": "^1.16.5",
     "@torii/core": "workspace:*",
     "@torii/ui": "workspace:*",
     "@supabase/supabase-js": "^2.112.3",
     "@tauri-apps/api": "^2.11.1",
-    "kavach": "link:kavach"
+    "kavach": "^1.4.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.62.1",
@@ -37,6 +36,7 @@
     "svelte": "^5.56.9",
     "svelte-check": "^4.7.6",
     "unocss": "^66.7.5",
+    "@unocss/extractor-svelte": "^66.7.5",
     "@unocss/reset": "^66.7.5",
     "vite": "^8.2.1",
     "vitest": "^4.1.10"

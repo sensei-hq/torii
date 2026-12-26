@@ -1,7 +1,8 @@
 //! C6 LLM-as-judge (P6). An **opt-in, metered** quality signal: after a chat response
 //! is persisted, if the `quality-judge` feature is enabled for the tenant, a background
-//! task asks a cheap local reasoning model (the `judge` chain → gemma4 via ollama, $0)
-//! to score the response 0..1. The judge is itself inference (C6-a): it reserves +
+//! task asks a model on the operator-configured judge chain (`TORII_JUDGE_CHAIN`, `judge` as
+//! the fallback — the seeded `judge` chain runs hosted models, served on the tenant's BYOK
+//! credentials) to score the response 0..1. The judge is itself inference (C6-a): it reserves +
 //! commits its own budget hold and writes its own `inference_calls` row (`tier='judge'`).
 //! The score is recorded as an `implicit` `judge_score` `quality_signals` row keyed to
 //! the JUDGED call. Ships **default-off**; runs async so it never adds latency to the
@@ -10,6 +11,7 @@
 use gateway::store::{CallStatus, GatewayStore, InferenceCall};
 use gateway::types::{
     capability::Capability,
+    config::FallbackChainConfig,
     request::{InferenceRequest, Message, MessageRole, Payload},
 };
 use uuid::Uuid;
@@ -77,36 +79,38 @@ pub struct JudgeRun {
     pub cost_basis: Option<gateway::types::cost::CostBasis>,
 }
 
-/// Run the judge chain for one question/answer pair (single retry on an empty/unparseable
-/// score — small local models occasionally return an empty completion). The judge is a call
-/// made for `tenant`: it is served on the tenant's own credentials and holds the operator's
-/// keys to the tenant's platform allowance (`crate::routes::chat::execute_within_allowance`).
-/// NO budget, NO persistence — the caller owns those. Returns `None` only if the answer was
-/// empty or the judge produced no response at all.
-pub async fn execute_judge(
-    state: &SharedState,
-    tenant: Uuid,
-    question: &str,
-    answer: &str,
-) -> Option<JudgeRun> {
-    if answer.trim().is_empty() {
-        return None;
+/// Check the configured judge chain at boot: it must exist (an active chain with active
+/// members) and be a chat chain. The `Err` is the operator-facing reason.
+pub fn check_judge_chain(name: &str, chain: Option<&FallbackChainConfig>) -> Result<(), String> {
+    let chain = chain.ok_or_else(|| {
+        format!(
+            "judge chain '{name}' is not configured \
+             (no active chain with active members in the catalog)"
+        )
+    })?;
+    if chain.capability != Capability::TextChat {
+        return Err(format!(
+            "judge chain '{name}' is a {:?} chain, not a chat chain",
+            chain.capability
+        ));
     }
+    Ok(())
+}
 
-    // Judge inference on the `judge` chain (local, $0). gemma4 is a REASONING model — it
-    // needs enough output budget to finish its chain-of-thought and emit the final score,
-    // else `content` comes back empty (ollama puts the CoT in `reasoning`).
-    let prompt = judge_prompt(question, answer);
-    // The worst case of one judge call (~4 chars/token, as the chat reserve estimates it): what
-    // a call whose cost is unknown is charged.
-    let worst_case = crate::budgets::estimate((prompt.chars().count() / 4) as u32, 512);
-    let mut ireq = InferenceRequest {
+/// The judge's inference request for one question/answer pair, on `chain`.
+fn judge_request(chain: &str, question: &str, answer: &str) -> InferenceRequest {
+    // Enough output budget for a reasoning model (a local gemma4, say) to finish its
+    // chain-of-thought and emit the final score — else `content` comes back empty.
+    InferenceRequest {
         capability: Capability::TextChat,
         model: None,
         router: None,
-        chain: Some("judge".to_string()),
+        chain: Some(chain.to_string()),
         payload: Payload::Chat {
-            messages: vec![Message::text(MessageRole::User, prompt)],
+            messages: vec![Message::text(
+                MessageRole::User,
+                judge_prompt(question, answer),
+            )],
             system: None,
             max_tokens: Some(512),
             temperature: None,
@@ -120,17 +124,17 @@ pub async fn execute_judge(
             cacheable: false,
             thinking: None,
         },
-        // Budget-gated below unless an operator key could serve (allowance-bounded).
+        // Budget-gated in execute_judge unless an operator key could serve.
         budget: None,
         auth: None,
         panel: None,
         consensus: None,
-        // Internal quality scorer on the fixed local `judge` chain — keep it
-        // resilient regardless of the workspace's user-facing fallback policy.
+        // Internal quality scorer on the configured judge chain — keep it resilient
+        // regardless of the workspace's user-facing fallback policy.
         allow_fallback: true,
-        // Filled with the tenant's own provider credentials below.
+        // Filled with the tenant's own provider credentials in execute_judge.
         credentials: Default::default(),
-        // SP-ROUTE-1: no per-request routing preferences — the `judge` chain's own
+        // SP-ROUTE-1: no per-request routing preferences — the judge chain's own
         // order is the policy. None ⇒ the engine's default strategy.
         routing: None,
         correlation_id: None,
@@ -140,7 +144,32 @@ pub async fn execute_judge(
         session_id: None,
         project_id: None,
         credential_policy: Default::default(),
-    };
+    }
+}
+
+/// Run the judge chain for one question/answer pair (single retry on an empty/unparseable
+/// score — small local models occasionally return an empty completion). The judge is a call
+/// made for `tenant`: served on the tenant's own credentials and held to the tenant's
+/// platform allowance (`crate::routes::chat::execute_within_allowance`) like any tenant
+/// call. NO budget reserve, NO persistence — the caller owns those. Returns `None` only
+/// if the answer was empty or the judge produced no response at all.
+pub async fn execute_judge(
+    state: &SharedState,
+    tenant: Uuid,
+    question: &str,
+    answer: &str,
+) -> Option<JudgeRun> {
+    if answer.trim().is_empty() {
+        return None;
+    }
+
+    // The worst case of one judge call (~4 chars/token, as the chat reserve estimates
+    // it): what a call whose cost is unknown is charged.
+    let worst_case = crate::budgets::estimate(
+        (judge_prompt(question, answer).chars().count() / 4) as u32,
+        512,
+    );
+    let mut ireq = judge_request(&state.judge_chain, question, answer);
     if state.router_policy.operator_routers(&ireq).is_empty() {
         ireq.budget = Some(worst_case);
     }
@@ -212,10 +241,8 @@ pub async fn judge_response(
         return;
     }
 
-    // 1. Budget reserve for the judge call (metered; $0 on local, still flows through C3).
-    //    gemma4 is a REASONING model — it needs enough output budget to finish its
-    //    chain-of-thought and emit the final score, else `content` comes back empty
-    //    (ollama puts the CoT in `reasoning`, `content` only fills once it concludes).
+    // 1. Budget reserve for the judge call (metered through C3 like any inference), with
+    //    room for the 512 output tokens a reasoning judge needs to reach its score.
     let est = crate::budgets::estimate(200, 512);
     let hold = match crate::budgets::reserve(&state.pool, tenant, node, est, None).await {
         Ok(h) => h,
@@ -239,14 +266,14 @@ pub async fn judge_response(
         subject_id: Some(node),
         tier: Some("judge".to_string()),
         capability: Capability::TextChat,
-        chain_id: Some("judge".to_string()),
+        chain_id: Some(state.judge_chain.clone()),
         adapter: run.adapter.clone(),
         model: run.model.clone(),
         api_model_id: run.api_model_id.clone(),
         input_tokens: run.input_tokens,
         output_tokens: run.output_tokens,
         cost_usd: run.cost,
-        cost_estimated: None, // §D LN-4: the C6 judge is a $0 local call with no pre-call estimate
+        cost_estimated: None, // §D LN-4: execute_judge reports the actual cost, not the pre-call estimate
         duration_ms: run.duration_ms,
         status: if run.success {
             CallStatus::Success
@@ -298,5 +325,55 @@ pub async fn judge_response(
             "judge: unparseable score from {:?}",
             run.raw.chars().take(60).collect::<String>()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway::types::config::{ChainEntry, Plane};
+
+    fn chain(id: &str, cap: Capability) -> FallbackChainConfig {
+        FallbackChainConfig {
+            id: id.into(),
+            capability: cap,
+            models: vec![ChainEntry {
+                model: "claude-sonnet-4-5".into(),
+                router: Some("anthropic".into()),
+                api_model_id: None,
+                priority: 1,
+                plane: Plane::Cloud,
+            }],
+            fallback_triggers: Vec::new(),
+        }
+    }
+
+    // The judge chain is operator config (TORII_JUDGE_CHAIN): a name the catalog lacks, or a
+    // chain that is not a chat chain, must be reported at boot, naming the chain.
+    #[test]
+    fn a_missing_judge_chain_is_reported_by_name() {
+        let err = check_judge_chain("judge-hosted", None).unwrap_err();
+        assert!(err.contains("judge-hosted"), "{err}");
+    }
+
+    #[test]
+    fn a_non_chat_judge_chain_is_refused() {
+        let c = chain("embedding", Capability::TextEmbed);
+        let err = check_judge_chain("embedding", Some(&c)).unwrap_err();
+        assert!(err.contains("chat"), "{err}");
+    }
+
+    #[test]
+    fn a_chat_judge_chain_is_ready() {
+        let c = chain("judge", Capability::TextChat);
+        assert!(check_judge_chain("judge", Some(&c)).is_ok());
+    }
+
+    // The judge runs on the configured chain, not a fixed `judge` name.
+    #[test]
+    fn the_judge_runs_on_the_configured_chain() {
+        let req = judge_request("judge-hosted", "q?", "a.");
+        assert_eq!(req.chain.as_deref(), Some("judge-hosted"));
+        assert_eq!(req.capability, Capability::TextChat);
     }
 }

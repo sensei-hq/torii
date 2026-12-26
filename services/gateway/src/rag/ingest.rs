@@ -17,7 +17,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::chunk::Chunker;
-use super::embed::Embedder;
+use super::embed::{EmbedCaller, Embedder};
 use super::parse::{DocIR, DocumentParser, ParseOpts};
 use super::storage::{object_path, ObjectStore};
 use super::store::{AssetRow, DocStore};
@@ -144,7 +144,12 @@ impl Ingestor {
             .set_status(tenant, doc, "embedding", None)
             .await?;
         let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-        let embeddings = self.embedder.embed(&texts).await?; // validate_dims enforced inside
+        // The uploader who kicked the ingest pays for its embeddings (validate_dims inside).
+        let caller = EmbedCaller {
+            tenant,
+            subject: actor,
+        };
+        let embeddings = self.embedder.embed(&caller, &texts).await?;
 
         // ---- index (commit chunks + atomically retire the prior version) ------------------------
         self.store.set_status(tenant, doc, "indexing", None).await?;

@@ -46,7 +46,7 @@ pub struct AppState {
     /// F3 per-tenant BYOK credential cache. `None` vault ⇒ BYOK disabled (no KEK) —
     /// `get` returns an empty map, so tenants are served only on keyless and operator-allowed
     /// routers (see `router_policy`).
-    pub tenant_keys: TenantKeyCache,
+    pub tenant_keys: Arc<TenantKeyCache>,
     /// Whether tenant credentials are enabled on this instance (a KEK resolved at boot). Off,
     /// `tenant_keys` holds no vault and a tenant's connected providers cannot be used.
     pub byok_enabled: bool,
@@ -62,9 +62,42 @@ pub struct AppState {
     pub ingestor: Arc<crate::rag::ingest::Ingestor>,
     /// C5 RAG · hybrid retrieval engine (dense pgvector + BM25 fused by RRF, isolation in-query).
     pub retriever: Arc<dyn crate::rag::retrieve::RetrievalEngine>,
+    /// C6 · the chain the quality judge runs on (`TORII_JUDGE_CHAIN`, `judge` as the fallback).
+    pub judge_chain: String,
 }
 
 pub type SharedState = Arc<AppState>;
+
+/// F3 BYOK: overlay `tenant`'s decrypted vault keys onto the request as the per-call
+/// `credentials` override (the engine prefers them over the platform/env key per router).
+/// **Fail-safe** — an empty map or a vault error leaves the request on platform keys; a bad BYOK
+/// setup never denies inference. Shared by chat, Ask, the judge and RAG embeddings.
+pub(crate) async fn apply_tenant_credentials(
+    keys: &TenantKeyCache,
+    tenant: uuid::Uuid,
+    ireq: &mut gateway::types::request::InferenceRequest,
+) {
+    // api_key credentials (raw values → the engine's x-api-key path).
+    match keys.get(tenant).await {
+        Ok(creds) if !creds.is_empty() => ireq.credentials = (*creds).clone(),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("F3: tenant key resolve failed, using platform keys: {e}"),
+    }
+    // OAuth credentials — marked with the kernel `oauth:` prefix so the adapter presents them
+    // as a bearer token. Overlaid on the same map keyed by router name; a router with both an
+    // api_key and an oauth credential gets the oauth one (the adapter honours the marker).
+    match keys.get_oauth(tenant).await {
+        Ok(oauth) => {
+            for (router, token) in oauth.iter() {
+                ireq.credentials.insert(
+                    router.clone(),
+                    format!("{}{}", gateway::types::credential::OAUTH_PREFIX, token),
+                );
+            }
+        }
+        Err(e) => tracing::warn!("F3: tenant oauth resolve failed, using platform keys: {e}"),
+    }
+}
 
 /// Build the F3 BYOK cache, choosing the KEK source by deployment (`TORII_ENV`, default `dev` —
 /// the same var the rest of the gateway reads):
@@ -127,10 +160,13 @@ pub(crate) fn test_state(
     tenant_keys: TenantKeyCache,
     byok_enabled: bool,
 ) -> SharedState {
+    let tenant_keys = Arc::new(tenant_keys);
     let embedder: Arc<dyn crate::rag::embed::Embedder> =
         Arc::new(crate::rag::embed::EngineEmbedder::new(
             gateway.clone(),
-            "embedding".into(),
+            pool.clone(),
+            tenant_keys.clone(),
+            Err("no embedding chain in this test state".into()),
             router_policy.operator_served(),
         ));
     let object_store: Arc<dyn crate::rag::storage::ObjectStore> = Arc::new(
@@ -160,6 +196,7 @@ pub(crate) fn test_state(
         object_store,
         ingestor,
         retriever,
+        judge_chain: "judge".into(),
     })
 }
 

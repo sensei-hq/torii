@@ -1,31 +1,31 @@
 # docs/CHECKPOINT.md — current state (overwrite per commit, <40 lines)
 
-Slice: 1.0.0 build — Phase 1+rag merged; AG-10 (#47) PR open; gateway cut pending macOS CI.
+Slice: 1.0.0 build — Phase 2: #204 invite PR open; #70 closed; gateway 0.18.0 live.
 
-Done (develop @ 1d677cf+, 2026-12-26)
-- Merged: #194 deps (rokkit1.16.5/kavach1.4.0) · #195 stack A · #196 stack B+
-  reconcile · #197 DECISIONS §13 rulings · #198 rag chains (#68).
-  Closed: #176 #187 #188 #189 #190 #191 #68. Wave-2 worktrees/branches removed.
-- PR #199 (feat/ag10-gate-authorization): slice1 CoreAuthorizer+principal+boot
-  wiring; slice2 authorized decide/answer/signal (refusal journals nothing;
-  signal records decider). Full cli suite + clippy green locally.
-- Follow-ups filed: #200 tool-confirm gating, #201 approver population.
+Done (develop @ post-#203, 2026-12-26)
+- Merged: #194 deps · #195/#196 stacks · #197 rulings · #198 rag · #199 AG-10
+  (#47 closed; #70 server) · #202 #70 desktop keychain enroll (closed #70) ·
+  #203 gateway re-pin v0.18.0 (closed #186). Gateway: #257 deps + #258 bump
+  merged, tag v0.18.0 pushed, #256 closed; dependabot #122-131 auto-closed.
+- PR #204 (feat/member-invites): #69 invite flow — member_invites DDL,
+  member.manage RPCs + subset guard, trigger redemption, admin People UI.
+  Gateway suite 174 green locally on sibling v0.18.0.
 
 Remaining
-- gateway#257 macOS rerun in_progress → merge → cut v0.18.0 → torii re-pin
-  #186 (15 pins + RouterConfig.plane fixes) → sibling to v0.18.0.
-- Merge #199 (close #47). Phase 2: #70 devices (next), #67→#69 invite,
-  #51/#48 agents, #71 DB cutover. Phase 3: #151/#74/#75, e2e, tag 1.0.0.
+- Merge #204 (close #69). #51/#48 agents. #71 DB cutover (destructive-reset
+  ruling needed). #67 prod email (human: provider + DNS).
+- Phase 3: #151/#74/#75 CI hardening, Playwright e2e web+Tauri green (never
+  run end-to-end yet), tag 1.0.0; signed desktop #73 → 1.0.1 (org APPLE_*).
 
 Next command
-- `gh pr checks 257 -R sensei-hq/gateway; gh pr checks 199 -R sensei-hq/torii`
+- `gh pr checks 204` → merge on green; then scope #51/#48.
 
 Open questions
 - #71 destructive prod reset acceptable? #67 email provider/DNS (human).
+  #193 BUMP_CARGO crates ruling before tagging.
 
 Known-broken
 - rust-tests-db flake: heavy_boots connection count under parallel load.
-- Gateway sibling at v0.17.0 until #186; main breaks torii local builds.
-- dbd local 0.27.10 vs CI pin 0.27.5. DBs need reconcile+deploy after wave-2
-  DDL (#178 one-root caveat). Torii DB :55322; scratch ci-a..d on :55499+ may linger.
-- Builds ~30Gi free; never plain `cargo clean` (deletes target symlink).
+- Existing DBs need `dbd reconcile`+deploy for wave-2 + member_invites DDL.
+- dbd local 0.27.10 vs CI pin 0.27.5. Scratch PG ci-a..d on :55499+ may linger.
+- Builds ~27Gi free; never plain `cargo clean` (deletes target symlink).

@@ -1197,7 +1197,7 @@ pub(crate) async fn heavy_with(
         light,
         scheduler: boot.scheduler,
         clock: boot.clock,
-        events: boot.events,
+        events: boot.events.expect("run events not yet taken"),
         registry,
         gateway_chains: boot.chains,
         gateway_pricing: boot.pricing,

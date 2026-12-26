@@ -8,7 +8,7 @@ description = "Torii's shared Rust data layer — the one place the API (service
 name = "torii_core"
 
 [dependencies]
-# One gateway version across torii (TM-8a). Dev resolves via the workspace [patch].
+# One gateway version across torii (TM-8a). Sibling dev: `make dev-patch` (#74).
 gateway = { package = "sensei-gateway", git = "https://github.com/sensei-hq/gateway", tag = "v0.18.0" }
 anyhow = "1"
 # AG-9 (#46): the shipped default registry (`defaults/`) is compiled into the binary, so

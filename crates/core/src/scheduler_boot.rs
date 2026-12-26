@@ -88,10 +88,15 @@ impl Default for SchedulerBootOpts {
 pub struct SchedulerBoot {
     pub scheduler: Scheduler,
     pub executor: Executor,
+    /// The journal the executor writes — handed back so callers can fold it
+    /// (charge settlement, status reads) without reopening the stores.
+    pub journal: Arc<dyn ExecutionJournal>,
     pub handle: RegistryHandle,
     pub chains: HashMap<String, gateway::types::config::FallbackChainConfig>,
     pub pricing: GatewayConfig,
-    pub events: RunEvents,
+    /// `Some` until a consumer takes it (the gateway drains it to the log;
+    /// the CLI hands it to `HeavyDeps`).
+    pub events: Option<RunEvents>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -225,10 +230,11 @@ pub async fn build_scheduler(
     Ok(SchedulerBoot {
         scheduler,
         executor,
+        journal: stores.journal.clone(),
         handle,
         chains,
         pricing,
-        events,
+        events: Some(events),
         clock,
     })
 }

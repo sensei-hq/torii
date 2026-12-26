@@ -176,6 +176,10 @@ BUMP_JSON  := package.json apps/admin/package.json apps/desktop/package.json \
               packages/core/package.json packages/ui/package.json \
               apps/desktop/src-tauri/tauri.conf.json
 BUMP_CARGO := services/gateway/Cargo.toml apps/desktop/src-tauri/Cargo.toml
+# crates/* (core, cli, tools) are intentionally NOT bumped: they are internal
+# libraries versioned by git tag, never published; the product version lives in
+# VERSION + the apps above. Recorded under torii#193 (2026-12-26) — revisit if
+# a crate is ever published independently.
 
 bump: ## Bump VERSION + all package.json / Cargo.toml / tauri.conf in lockstep, commit + tag
 	@if [ -z "$(v)" ]; then echo "Usage: make bump v=patch|minor|major|<version>"; exit 1; fi

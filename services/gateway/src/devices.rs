@@ -157,6 +157,51 @@ pub fn validate_sync_policy(v: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// #70: a fresh enrollment challenge — 256 bits of `getrandom` entropy (two v4
+/// UUIDs), hex-encoded. The desktop signs the hex string's bytes with its
+/// keychain-held Ed25519 key; the gateway verifies server-side. Single-use:
+/// issuing replaces any live nonce for the (tenant, profile), a successful
+/// enroll consumes it, and it expires after [`ENROLL_NONCE_TTL_MINUTES`].
+pub fn new_nonce_hex() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Minutes an enrollment nonce stays live (one sign-in attempt's worth of
+/// retries after a typo'd signature; fail-closed past it).
+pub const ENROLL_NONCE_TTL_MINUTES: i64 = 10;
+
+/// #70: verify an enrollment signature — `sig` must be a valid Ed25519
+/// signature, by the keypair whose public part is `pubkey_b64`, over the exact
+/// issued `nonce_hex` bytes. Every malformed input (bad base64, wrong key or
+/// signature length) is `false` — the caller maps that to a refusal that
+/// inserts nothing.
+pub fn verify_enrollment(pubkey_b64: &str, nonce_hex: &str, sig_b64: &str) -> bool {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    let Ok(pubkey) = B64.decode(pubkey_b64) else {
+        return false;
+    };
+    let Ok(pubkey) = <[u8; 32]>::try_from(pubkey.as_slice()) else {
+        return false;
+    };
+    let Ok(sig) = B64.decode(sig_b64) else {
+        return false;
+    };
+    let Ok(sig) = <[u8; 64]>::try_from(sig.as_slice()) else {
+        return false;
+    };
+    let Ok(key) = VerifyingKey::from_bytes(&pubkey) else {
+        return false;
+    };
+    key.verify(nonce_hex.as_bytes(), &Signature::from_bytes(&sig))
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +417,43 @@ mod tests {
             parse_stale_threshold(Some("-5".into())),
             DEFAULT_STALE_THRESHOLD_S
         );
+    }
+
+    /// #70: the enrollment signature verifies only for the matching keypair
+    /// over the exact issued nonce; anything malformed fails closed.
+    #[test]
+    fn enrollment_signature_verifies_only_for_the_matching_key_and_nonce() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let nonce = super::new_nonce_hex();
+        assert_eq!(nonce.len(), 64, "two v4 uuids of entropy, hex");
+        let sig = B64.encode(key.sign(nonce.as_bytes()).to_bytes());
+        let pubkey = B64.encode(key.verifying_key().to_bytes());
+
+        assert!(super::verify_enrollment(&pubkey, &nonce, &sig));
+        assert!(
+            !super::verify_enrollment(&pubkey, &super::new_nonce_hex(), &sig),
+            "a signature over a DIFFERENT nonce must not verify"
+        );
+        let other = SigningKey::from_bytes(&[9u8; 32]);
+        let other_pub = B64.encode(other.verifying_key().to_bytes());
+        assert!(
+            !super::verify_enrollment(&other_pub, &nonce, &sig),
+            "a signature from another key must not verify"
+        );
+        assert!(!super::verify_enrollment("!!", &nonce, &sig));
+        assert!(!super::verify_enrollment(&pubkey, &nonce, "!!"));
+        assert!(!super::verify_enrollment(
+            &B64.encode([0u8; 31]),
+            &nonce,
+            &sig
+        ));
+        assert!(!super::verify_enrollment(
+            &pubkey,
+            &nonce,
+            &B64.encode([0u8; 63])
+        ));
     }
 }

@@ -175,6 +175,28 @@ async fn main() -> anyhow::Result<()> {
     let allowance = keys::OperatorKeyAllowance::from_env();
     let router_policy = keys::apply_operator_allowance(&mut config, &allowance);
 
+    // C5 embedding chain (operator config — `TORII_EMBED_CHAIN`, `embedding` as the fallback),
+    // checked against the catalog at boot, before Gateway::new moves the config: one model, a
+    // declared output dimension equal to the `vector(1024)` index. A chain that fails the check
+    // leaves RAG answering "embedding unavailable" with the reason; chat is unaffected.
+    let embed_chain_name =
+        std::env::var("TORII_EMBED_CHAIN").unwrap_or_else(|_| "embedding".into());
+    let embed_chain =
+        crate::rag::embed::resolve_embed_chain(&pool, &config, &embed_chain_name).await;
+    match &embed_chain {
+        Ok(c) => tracing::info!("rag: embedding chain '{}' ready ({})", c.name, c.model),
+        Err(reason) => tracing::error!("rag: embedding unavailable — {reason}"),
+    }
+
+    // C6 judge chain (operator config — `TORII_JUDGE_CHAIN`, `judge` as the fallback), checked
+    // at boot. A chain that fails the check is logged; the judge then fails per call (it is
+    // best-effort and never blocks the judged response).
+    let judge_chain = std::env::var("TORII_JUDGE_CHAIN").unwrap_or_else(|_| "judge".into());
+    match crate::judge::check_judge_chain(&judge_chain, config.chains.get(&judge_chain)) {
+        Ok(()) => tracing::info!("judge: chain '{judge_chain}' ready"),
+        Err(reason) => tracing::error!("judge: unavailable — {reason}"),
+    }
+
     // Build the router_id → env_var_name map before Gateway::new moves config.
     let router_env = keys::router_env_map(&config);
 
@@ -199,23 +221,29 @@ async fn main() -> anyhow::Result<()> {
     // ⇒ BYOK disabled: tenants' own credentials cannot be used, so only keyless and
     // operator-allowed routers serve — the gateway still starts.
     let (tenant_keys, byok_enabled) = crate::state::build_tenant_key_cache(pool.clone()).await;
+    let tenant_keys = Arc::new(tenant_keys);
 
     // C5 RAG wiring — config-driven, no-hardcoded-ops (chain / model / bucket from env):
     //   embedder  → the sensei engine over a named embedding chain (mock↔prod seam),
     //   store     → Supabase Storage (originals + derived artifacts, signed URLs),
     //   ingestor  → parse → redact-at-rest → chunk → embed → index (spawned per ingest request),
     //   retriever → hybrid_search (dense pgvector + BM25 fused by RRF, isolation in-query).
-    let embed_chain = std::env::var("TORII_EMBED_CHAIN").unwrap_or_else(|_| "embedding".into());
     let embedder: Arc<dyn crate::rag::embed::Embedder> =
         Arc::new(crate::rag::embed::EngineEmbedder::new(
             gateway.clone(),
-            embed_chain,
+            pool.clone(),
+            tenant_keys.clone(),
+            embed_chain.clone(),
             router_policy.operator_served(),
         ));
     let object_store: Arc<dyn crate::rag::storage::ObjectStore> =
         Arc::new(crate::rag::storage::SupabaseStorage::from_env());
-    let embed_model =
-        std::env::var("TORII_EMBED_MODEL").unwrap_or_else(|_| "mxbai-embed-large".into());
+    // The model recorded on each document is the one the checked chain runs — never a separate
+    // setting that could drift from what actually embedded it.
+    let embed_model = embed_chain
+        .as_ref()
+        .map(|c| c.model.clone())
+        .unwrap_or_else(|_| "unavailable".into());
     let ingestor = Arc::new(crate::rag::ingest::Ingestor {
         pool: pool.clone(),
         store: crate::rag::store::DocStore::new(pool.clone()),
@@ -245,6 +273,7 @@ async fn main() -> anyhow::Result<()> {
         object_store,
         ingestor,
         retriever,
+        judge_chain,
     });
 
     // O1: background audit → SIEM streamer (no-op until a `siem` notification_channel exists).

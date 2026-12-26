@@ -218,7 +218,7 @@ pub async fn ask(
         Ok(r) => r,
         Err(e) => {
             tracing::error!("ask: retrieve (space {space_id}): {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "retrieval failed").into_response();
+            return super::retrieve::rag_error_response(&e).into_response();
         }
     };
     // The grounding set: the kept (non-dropped) chunks, capped for prompt size.

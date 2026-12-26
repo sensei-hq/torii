@@ -207,6 +207,11 @@ impl Hold {
         self.amount
     }
 
+    /// The hold's reservation id (for ledger attribution).
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
     /// Run the metered provider call and settle the hold with its outcome — commit `cost` of a
     /// success, release on a failure. The call and its settle run on a task of their own, so once
     /// the call has started, cancelling the caller (the client went away) neither drops the call

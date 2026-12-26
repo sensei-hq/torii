@@ -215,6 +215,11 @@ jobs:
           bun-version: 1.4.3
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
+      # The build inlines $env/static/public vars from apps/desktop/.env (gitignored,
+      # present on dev machines, absent here) — seed it from the example. The e2e
+      # build stubs auth/inference (VITE_E2E), so placeholder values suffice.
+      - name: Seed desktop .env for the build
+        run: cp -n apps/desktop/.env.example apps/desktop/.env
       - name: Desktop Tauri e2e (built binary)
         run: bun run --filter @torii/desktop test:e2e
 

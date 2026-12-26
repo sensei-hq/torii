@@ -73,6 +73,8 @@ pub struct JudgeRun {
     pub output_tokens: Option<u32>,
     pub success: bool,
     pub attempts: u8,
+    /// The engine's cost basis for the last judge call, for its ledger row.
+    pub cost_basis: Option<gateway::types::cost::CostBasis>,
 }
 
 /// Run the judge chain for one question/answer pair (single retry on an empty/unparseable
@@ -87,16 +89,17 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
     // Judge inference on the `judge` chain (local, $0). gemma4 is a REASONING model — it
     // needs enough output budget to finish its chain-of-thought and emit the final score,
     // else `content` comes back empty (ollama puts the CoT in `reasoning`).
+    let prompt = judge_prompt(question, answer);
+    // The worst case of one judge call (~4 chars/token, as the chat reserve estimates it): what
+    // a call whose cost is unknown is charged.
+    let worst_case = crate::budgets::estimate((prompt.chars().count() / 4) as u32, 512);
     let ireq = InferenceRequest {
         capability: Capability::TextChat,
         model: None,
         router: None,
         chain: Some("judge".to_string()),
         payload: Payload::Chat {
-            messages: vec![Message::text(
-                MessageRole::User,
-                judge_prompt(question, answer),
-            )],
+            messages: vec![Message::text(MessageRole::User, prompt)],
             system: None,
             max_tokens: Some(512),
             temperature: None,
@@ -110,7 +113,8 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
             cacheable: false,
             thinking: None,
         },
-        budget: None,
+        // Only a priced candidate whose worst case fits is admitted: never an unpriced one.
+        budget: Some(worst_case),
         auth: None,
         panel: None,
         consensus: None,
@@ -139,12 +143,7 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
     for _ in 0..2 {
         match state.gateway.execute(&ireq).await {
             Ok(r) => {
-                cost += r
-                    .actual_cost
-                    .as_ref()
-                    .map(|c| c.total_cost)
-                    .or_else(|| r.estimated_cost.as_ref().map(|e| e.estimated))
-                    .unwrap_or(0.0);
+                cost += crate::routes::chat::metered_cost(&r, worst_case);
                 raw = r.content.clone().unwrap_or_default();
                 score = parse_score(&raw);
                 last = Some(r);
@@ -175,6 +174,7 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
         output_tokens: r.usage.as_ref().map(|u| u.output_tokens),
         success: r.success,
         attempts: r.attempts.len() as u8,
+        cost_basis: r.attribution.as_deref().map(|a| a.cost_basis),
     })
 }
 
@@ -205,15 +205,13 @@ pub async fn judge_response(
         Err(_) => return,
     };
 
-    // Judge inference (shared with the synchronous /v1/judge endpoint).
-    let run = match execute_judge(&state, &question, &answer).await {
-        Some(r) => r,
-        None => {
-            let _ = crate::budgets::release(&state.pool, tenant, hold).await;
-            return;
-        }
+    // Judge inference (shared with the synchronous /v1/judge endpoint), run with its hold:
+    // committed, or released if the judge produced nothing.
+    let (st, q, a) = (state.clone(), question.clone(), answer.clone());
+    let call = async move { execute_judge(&st, &q, &a).await.ok_or(()) };
+    let Ok(run) = hold.run(call, |r| r.cost).await else {
+        return;
     };
-    let _ = crate::budgets::commit(&state.pool, tenant, hold, run.cost).await;
 
     // Persist the judge's own inference_calls row (the judge IS inference).
     let judge_call = InferenceCall {
@@ -242,10 +240,10 @@ pub async fn judge_response(
         recorded_at: chrono::Utc::now(),
         run_id: None,
         // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-        // source, caller attribution, cost basis and hold settlement are not carried yet.
+        // source, caller attribution and hold settlement are not carried yet; the cost basis is.
         credential_source: None,
         caller_id: None,
-        cost_basis: None,
+        cost_basis: run.cost_basis,
         charged_usd_micros: None,
         reservations: Vec::new(),
     };

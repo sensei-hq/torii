@@ -62,6 +62,27 @@ export function toneForPct(pct: number): Tone {
 	return 'success'
 }
 
+/**
+ * The node's current period window as a short label — "Dec 1 – Jan 1" for a weekly/monthly
+ * period, with the turnover time for a daily one ("Dec 23, 14:05 – Dec 24, 14:05"). Null when the
+ * server sent no window. `timeZone` defaults to the viewer's own.
+ */
+export function periodWindowLabel(n: BudgetNode, timeZone?: string): string | null {
+	if (!n.period_started_at || !n.period_ends_at) return null
+	const day = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone })
+	const time = new Intl.DateTimeFormat('en-US', {
+		hour: '2-digit',
+		minute: '2-digit',
+		hourCycle: 'h23',
+		timeZone
+	})
+	const fmt = (iso: string) => {
+		const d = new Date(iso)
+		return n.period === 'daily' ? `${day.format(d)}, ${time.format(d)}` : day.format(d)
+	}
+	return `${fmt(n.period_started_at)} – ${fmt(n.period_ends_at)}`
+}
+
 /** The kind a NEW child of a `parentKind` node should take: org→dept→team→user (leaf). */
 export function childKind(parentKind: string): string {
 	return parentKind === 'org' ? 'dept' : parentKind === 'dept' ? 'team' : 'user'

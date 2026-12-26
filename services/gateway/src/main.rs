@@ -37,6 +37,7 @@ mod quality; // C6: quality-signal capture (one implicit batch per inference cal
 mod rag; // C5: RAG ingestion pipeline + hybrid retrieval (docs/plans/C5-rag-backend-build-plan.md)
 mod redact; // C4: secret/PII redaction (DLP, §2 W5)
 mod routes;
+mod shutdown; // graceful drain on SIGTERM/SIGINT so in-flight budget holds settle
 mod siem; // O1: background audit → SIEM streamer (per-tenant cursor, at-least-once)
 mod state;
 mod store;
@@ -234,6 +235,8 @@ async fn main() -> anyhow::Result<()> {
 
     // O1: background audit → SIEM streamer (no-op until a `siem` notification_channel exists).
     siem::spawn(Arc::clone(&state));
+    // C3: background budget-period sweep (reserve/commit also roll periods over lazily).
+    budgets::spawn_period_sweep(Arc::clone(&state));
 
     // CORS: explicit method + header lists — wildcard is rejected by WKWebView/Safari
     let cors = CorsLayer::new()
@@ -439,7 +442,9 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(format!("{}:{}", host, port)).await?;
     tracing::info!("torii-gateway listening on {}:{}", host, port);
-    axum::serve(listener, app).await?;
+    // Stop gracefully: on SIGTERM/SIGINT, stop accepting and let in-flight calls commit or release
+    // their budget holds, for a bounded time.
+    shutdown::serve_until(listener, app, shutdown::signal(), shutdown::drain_timeout()).await?;
 
     Ok(())
 }

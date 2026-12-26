@@ -215,6 +215,19 @@ impl Org {
     }
 
     async fn drop_all(self) {
+        // The audit ledger is append-only (a trigger refuses deletes, so the tenant's cascade would
+        // too): a period reset writes to it, so the test tenant's rows go with triggers off.
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query("set local session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("delete from audit.audit_events where tenant_id = $1")
+            .bind(self.tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
         for p in &self.profiles {
             sqlx::query("delete from core.profiles where id = $1")
                 .bind(p)
@@ -1606,5 +1619,52 @@ async fn a_settle_and_a_release_read_the_journal_under_the_charges_row_lock() {
         release,
         "release_to_cap must read the journal under the row lock"
     );
+    o.drop_all().await;
+}
+
+/// A daily/weekly/monthly cap applies per period: admitting a run on a node whose period has ended
+/// starts its new period first — the cap is whole again and the closed period's spend is archived.
+#[cfg_attr(
+    not(have_database_url),
+    ignore = "needs a Postgres at $DATABASE_URL with torii's schema applied"
+)]
+#[tokio::test]
+async fn admission_starts_a_new_period_on_a_node_whose_period_has_ended() {
+    let Some(pool) = pool().await else { return };
+    let mut o = Org::new(&pool).await;
+    let u = o.user(&[o.personal_u]).await;
+    // Team A's monthly period ended a day ago with its $10 cap fully spent.
+    sqlx::query(
+        "update governance.nodes \
+            set spent_amount = cap_amount, period_started_at = now() - interval '1 month 1 day' \
+          where tenant_id = $1 and id = $2",
+    )
+    .bind(o.tenant)
+    .bind(o.team_a)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Team A is whole again, so the tightest cap is Personal U's $7.
+    let run = RunId(Uuid::new_v4());
+    assert_eq!(
+        o.charges()
+            .admit(run, u, None)
+            .await
+            .expect("the new period has headroom")
+            .total_micro_usd,
+        7 * DOLLAR
+    );
+    assert_eq!(o.spent(o.team_a).await, "0.000000");
+    let archived: Vec<String> = sqlx::query_scalar(
+        "select spent_amount::text from governance.node_periods \
+          where tenant_id = $1 and node_id = $2",
+    )
+    .bind(o.tenant)
+    .bind(o.team_a)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(archived, vec!["10.000000".to_string()]);
     o.drop_all().await;
 }

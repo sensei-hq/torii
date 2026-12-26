@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::{
@@ -206,13 +207,13 @@ fn build_inference_request(
 /// C3 hot-path preamble: resolve the caller's budget node and hard-reserve a
 /// worst-case estimate BEFORE inference. **Fail-closed** — a token with no tenant,
 /// a caller with no resolvable node, or an over-cap `hard` node is denied (402).
-/// Returns `(tenant, node, hold)` for the commit/release at the end of the call.
+/// Returns `(tenant, node, hold)`; the hold is committed or released at the end of the call.
 pub(crate) async fn reserve_budget(
     state: &SharedState,
     claims: &Claims,
     input_est: u32,
     max_tokens: u32,
-) -> Result<(Uuid, Uuid, Uuid), (StatusCode, String)> {
+) -> Result<(Uuid, Uuid, crate::budgets::Hold), (StatusCode, String)> {
     let tenant = claims.tenant_id.ok_or((
         StatusCode::PAYMENT_REQUIRED,
         "budgeted access required: token carries no tenant".to_string(),
@@ -449,6 +450,57 @@ fn error_response(code: StatusCode, msg: &str) -> Response {
         })
 }
 
+/// What a served call is charged, given `held` — the worst case reserved for it.
+///
+/// A call served on the local plane costs nothing. Otherwise the engine's cost basis decides:
+/// a priced call is charged what it cost, a call that failed before anything could be billed
+/// nothing, and a call whose cost is unknown — no pricing, no reported usage, or a billing
+/// outcome the engine cannot know — is charged the larger of the reserved worst case and the
+/// engine's own presumption, never $0. A response without an attribution (one the engine did
+/// not build) is charged its reported cost, else the reserved worst case.
+pub(crate) fn metered_cost(resp: &InferenceResponse, held: f64) -> f64 {
+    use gateway::types::cost::CostBasis;
+    if torii_core::metering::served_plane(&resp.attempts) == "local" {
+        return 0.0;
+    }
+    let Some(a) = resp.attribution.as_deref() else {
+        return resp.actual_cost.as_ref().map_or(held, |c| c.total_cost);
+    };
+    let presumed = a.charged_usd_micros as f64 / 1_000_000.0;
+    match a.cost_basis {
+        CostBasis::Priced => a.cost.as_ref().map_or(presumed, |c| c.total_cost),
+        CostBasis::Unbilled => 0.0,
+        CostBasis::Unpriced | CostBasis::Unmetered | CostBasis::Presumed => held.max(presumed),
+    }
+}
+
+/// The refusal for a budgeted call the engine would not start because a candidate it could
+/// take has no pricing: a cost that cannot be known cannot be held against a budget. The
+/// engine skips such a candidate before dispatch when the request carries a budget (its hold);
+/// a priced candidate on the same chain still serves. `None` for every other engine error.
+pub(crate) fn unpriced_refusal(
+    err: &gateway::types::error::GatewayError,
+) -> Option<(StatusCode, String)> {
+    let skipped = match err {
+        gateway::types::error::GatewayError::AllGated { skipped, .. }
+        | gateway::types::error::GatewayError::NoCandidates { skipped, .. } => skipped,
+        _ => return None,
+    };
+    skipped
+        .iter()
+        .any(|s| s.contains("model has no pricing"))
+        .then(|| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({
+                    "error": "model has no pricing: its cost cannot be charged against a budget",
+                    "code": "model_unpriced",
+                })
+                .to_string(),
+            )
+        })
+}
+
 // ---------------------------------------------------------------------------
 // POST /v1/chat
 // ---------------------------------------------------------------------------
@@ -478,16 +530,28 @@ pub async fn post_chat(
     // request-level idempotency (response caching) is deferred; every request performs
     // its own independent cap-gated reserve → no shared-hold budget bypass.
     let (tenant, node, hold) = reserve_budget(&state, &claims, input_est, max_tokens).await?;
+    // The engine admits only a candidate whose priced worst case fits the hold, and none
+    // without pricing (unknown, never free).
+    ireq.budget = Some(hold.amount());
 
+    // C3: the call runs with its hold — the actual spend is committed (the surplus released), or
+    // the hold released if inference failed — and completes even if this request goes away.
     let start = Instant::now();
-    let exec = state.gateway.execute(&ireq).await;
+    let gw = Arc::clone(&state.gateway);
+    let held = hold.amount();
+    let exec = hold
+        .run(async move { gw.execute(&ireq).await }, move |r| {
+            metered_cost(r, held)
+        })
+        .await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
     let resp = match exec {
         Ok(r) => r,
         Err(e) => {
-            // inference failed — release the hold so no headroom is consumed.
-            let _ = crate::budgets::release(&state.pool, tenant, hold).await;
+            if let Some(refusal) = unpriced_refusal(&e) {
+                return Err(refusal);
+            }
             // Don't disclose upstream/provider internals to the client — log server-side.
             tracing::error!("chat: gateway execute error: {}", e);
             return Err((
@@ -511,22 +575,9 @@ pub async fn post_chat(
         }
     };
     let model = resp.model.clone();
-    let cost_usd = resp
-        .actual_cost
-        .as_ref()
-        .map(|c| c.total_cost)
-        .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-        .unwrap_or(0.0);
+    let cost_usd = metered_cost(&resp, held);
     let input_tokens = resp.usage.as_ref().map(|u| u.input_tokens);
     let output_tokens = resp.usage.as_ref().map(|u| u.output_tokens);
-
-    // C3: commit the actual spend against the reserved hold (releases the surplus).
-    if let Err(e) = crate::budgets::commit(&state.pool, tenant, hold, cost_usd).await {
-        tracing::warn!(
-            "chat: budget commit failed (spend not recorded on node): {}",
-            e
-        );
-    }
 
     let chat_response = ChatResponse {
         content,
@@ -572,10 +623,10 @@ pub async fn post_chat(
             recorded_at: Utc::now(),
             run_id: None,
             // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            // source, caller attribution and hold settlement are not carried yet; the cost basis is.
             credential_source: None,
             caller_id: None,
-            cost_basis: None,
+            cost_basis: resp.attribution.as_deref().map(|a| a.cost_basis),
             charged_usd_micros: None,
             reservations: Vec::new(),
         };
@@ -722,6 +773,8 @@ pub async fn post_chat_stream(
         Ok(v) => v,
         Err((code, msg)) => return error_response(code, &msg),
     };
+    // As in post_chat: only a priced candidate that fits the hold is admitted.
+    ireq.budget = Some(hold.amount());
 
     // Channel that carries SSE-formatted lines as raw bytes.
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::convert::Infallible>>(32);
@@ -745,12 +798,7 @@ pub async fn post_chat_stream(
                 });
                 let _ = tx.send(Ok(sse_data(&chunk))).await;
 
-                let cost_usd = resp
-                    .actual_cost
-                    .as_ref()
-                    .map(|c| c.total_cost)
-                    .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-                    .unwrap_or(0.0);
+                let cost_usd = metered_cost(&resp, hold.amount());
 
                 // Emit done event with metadata
                 let done_chunk = serde_json::json!({
@@ -763,7 +811,7 @@ pub async fn post_chat_stream(
                 let _ = tx.send(Ok(sse_data(&done_chunk))).await;
 
                 // C3: commit the actual spend against the reserved hold.
-                if let Err(e) = crate::budgets::commit(&state.pool, tenant, hold, cost_usd).await {
+                if let Err(e) = hold.commit(cost_usd).await {
                     tracing::warn!("chat/stream: budget commit failed: {}", e);
                 }
 
@@ -810,10 +858,10 @@ pub async fn post_chat_stream(
                         recorded_at,
                         run_id: None,
                         // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-                        // source, caller attribution, cost basis and hold settlement are not carried yet.
+                        // source, caller attribution and hold settlement are not carried yet; the cost basis is.
                         credential_source: None,
                         caller_id: None,
-                        cost_basis: None,
+                        cost_basis: resp.attribution.as_deref().map(|a| a.cost_basis),
                         charged_usd_micros: None,
                         reservations: Vec::new(),
                     };
@@ -856,7 +904,11 @@ pub async fn post_chat_stream(
             }
             Err(e) => {
                 // inference failed — release the hold (no spend).
-                let _ = crate::budgets::release(&state.pool, tenant, hold).await;
+                hold.release().await;
+                if unpriced_refusal(&e).is_some() {
+                    let _ = tx.send(Ok(sse_error("model has no pricing"))).await;
+                    return;
+                }
                 // Don't disclose upstream/provider internals to the client — log server-side.
                 tracing::error!("chat/stream: gateway execute error: {}", e);
                 let _ = tx.send(Ok(sse_error("upstream provider error"))).await;
@@ -1084,27 +1136,24 @@ impl ModelTurn for GatewayModelTurn<'_> {
         let (_t, node, hold) = reserve_budget(self.state, self.claims, input_est, self.max_tokens)
             .await
             .map_err(|(code, msg)| tools::ToolError::Transport(format!("budget {code}: {msg}")))?;
+        ireq.budget = Some(hold.amount());
 
+        // The turn runs with its hold: committed or released even if the request goes away.
         let start = Instant::now();
-        let exec = self.state.gateway.execute(&ireq).await;
+        let gw = Arc::clone(&self.state.gateway);
+        let held = hold.amount();
+        let exec = hold
+            .run(async move { gw.execute(&ireq).await }, move |r| {
+                metered_cost(r, held)
+            })
+            .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let resp = match exec {
             Ok(r) => r,
-            Err(e) => {
-                let _ = crate::budgets::release(&self.state.pool, self.tenant, hold).await;
-                return Err(tools::ToolError::Transport(format!("engine: {e}")));
-            }
+            Err(e) => return Err(tools::ToolError::Transport(format!("engine: {e}"))),
         };
 
-        let cost = resp
-            .actual_cost
-            .as_ref()
-            .map(|c| c.total_cost)
-            .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-            .unwrap_or(0.0);
-        if let Err(e) = crate::budgets::commit(&self.state.pool, self.tenant, hold, cost).await {
-            tracing::warn!("chat/tools: budget commit failed: {e}");
-        }
+        let cost = metered_cost(&resp, held);
         *self.total_cost.lock().unwrap() += cost;
         if let Some(m) = &resp.model {
             *self.last_model.lock().unwrap() = Some(m.clone());
@@ -1145,10 +1194,10 @@ impl ModelTurn for GatewayModelTurn<'_> {
             recorded_at: Utc::now(),
             run_id: None,
             // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-            // source, caller attribution, cost basis and hold settlement are not carried yet.
+            // source, caller attribution and hold settlement are not carried yet; the cost basis is.
             credential_source: None,
             caller_id: None,
-            cost_basis: None,
+            cost_basis: resp.attribution.as_deref().map(|a| a.cost_basis),
             charged_usd_micros: None,
             reservations: Vec::new(),
         };
@@ -1347,16 +1396,21 @@ mod tests {
     /// and any fail-closed DB step (model enablement, the budget reserve) answers 500. A 400 from
     /// a handler on this state therefore proves the addressing check ran before all of them.
     fn unreachable_db_state() -> SharedState {
-        use gateway::adapters::AdapterRegistry;
-        use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
-        use std::sync::Arc;
-
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_secs(2))
             .connect_lazy("postgresql://postgres:postgres@127.0.0.1:1/postgres")
             .expect("a lazy pool never connects up front");
+        state_on(pool, Default::default())
+    }
+
+    /// A state over `pool` whose engine runs `config` with no adapters registered.
+    fn state_on(pool: sqlx::PgPool, config: gateway::types::config::GatewayConfig) -> SharedState {
+        use gateway::adapters::AdapterRegistry;
+        use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+        use std::sync::Arc;
+
         let gateway = Arc::new(gateway::Gateway::new(
-            Default::default(),
+            config,
             AdapterRegistry::new(),
             CircuitBreakerManager::new(CircuitBreakerConfig::default()),
         ));
@@ -1441,6 +1495,217 @@ mod tests {
         let body = String::from_utf8_lossy(&body);
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("either `chain` or `model`"), "{body}");
+    }
+
+    /// A tenant whose org root carries a hard cap of `cap`: every caller resolves to it.
+    async fn tenant_with_capped_root(pool: &sqlx::PgPool, cap: f64) -> (Uuid, Uuid) {
+        let t = Uuid::new_v4();
+        sqlx::query(
+            "insert into core.tenants (id, name, slug, modified_by) \
+             values ($1, 'priced-test', $2, 'priced-test')",
+        )
+        .bind(t)
+        .bind(format!("priced-test-{t}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into core.unit_levels (tenant_id, level, label) values ($1, 0, 'Organization') \
+             on conflict do nothing",
+        )
+        .bind(t)
+        .execute(pool)
+        .await
+        .unwrap();
+        let node: Uuid = sqlx::query_scalar(
+            "insert into core.org_units (tenant_id, parent_id, level, name, is_personal, modified_by) \
+             values ($1, null, 0, 'Organization', false, 'priced-test') returning id",
+        )
+        .bind(t)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into governance.nodes (tenant_id, id, org_unit_id, cap_amount, enforcement, modified_by) \
+             values ($1, $2, $2, $3::numeric, 'hard', 'priced-test')",
+        )
+        .bind(t)
+        .bind(node)
+        .bind(cap)
+        .execute(pool)
+        .await
+        .unwrap();
+        (t, node)
+    }
+
+    /// A budgeted chat on a chain whose only model has no pricing is refused before dispatch,
+    /// as the caller's 4xx naming the missing pricing, and nothing stays held or is spent.
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn a_chat_on_an_unpriced_model_is_refused_before_dispatch() {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        let (tenant, node) = tenant_with_capped_root(&pool, 10.0).await;
+        let config: gateway::types::config::GatewayConfig =
+            serde_json::from_value(serde_json::json!({
+                "routers": { "acme": { "url": "http://127.0.0.1:1" } },
+                "models": { "paid-model": {
+                    "id": "paid-model", "provider": "acme", "capabilities": ["text_chat"],
+                    "context_window": 8192, "max_output_tokens": 1024, "pricing": null
+                } },
+                "chains": { "paid": {
+                    "id": "paid", "capability": "text_chat",
+                    "models": [{ "model": "paid-model", "router": "acme", "priority": 1 }],
+                    "fallback_triggers": []
+                } }
+            }))
+            .expect("the fixture config parses");
+        let mut claims = tenant_claims();
+        claims.tenant_id = Some(tenant);
+        let mut req = req_with("hi");
+        req.chain = Some("paid".into());
+
+        let err = post_chat(
+            Extension(claims),
+            State(state_on(pool.clone(), config)),
+            Json(req),
+        )
+        .await
+        .expect_err("an unpriced model must be refused");
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", err.1);
+        assert!(err.1.contains("no pricing"), "{}", err.1);
+
+        // The hold is released (on its own task), and nothing is charged.
+        let mut amounts = (f64::NAN, f64::NAN);
+        for _ in 0..100 {
+            amounts = sqlx::query_as(
+                "select reserved_amount::float8, spent_amount::float8 from governance.nodes \
+                  where tenant_id = $1 and id = $2",
+            )
+            .bind(tenant)
+            .bind(node)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if amounts.0 == 0.0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            amounts,
+            (0.0, 0.0),
+            "(reserved, spent) after a refused call"
+        );
+    }
+
+    /// A served response for the charge rule: one successful attempt on `plane`, with the
+    /// engine's attribution for it.
+    fn served(
+        plane: gateway::types::config::Plane,
+        basis: gateway::types::cost::CostBasis,
+        cost: Option<f64>,
+        charged_usd_micros: u64,
+    ) -> InferenceResponse {
+        use gateway::types::cost::{Attribution, Cost};
+        use gateway::types::trace::{Attempt, AttemptStatus, ExecutionLocation};
+        let cost = cost.map(|total| Cost {
+            total_cost: total,
+            ..Cost::zero()
+        });
+        InferenceResponse {
+            decisions: None,
+            routing: None,
+            success: true,
+            content: Some("hi".into()),
+            embeddings: None,
+            transcription: None,
+            audio: None,
+            images: None,
+            videos: None,
+            model: Some("m".into()),
+            usage: None,
+            tool_calls: Vec::new(),
+            estimated_cost: None,
+            actual_cost: cost.clone(),
+            attribution: Some(Box::new(Attribution {
+                call_id: Uuid::new_v4(),
+                router: "r".into(),
+                model: "m".into(),
+                api_model_id: "m".into(),
+                usage: None,
+                cost,
+                cost_basis: basis,
+                cost_estimated: None,
+                charged_usd_micros,
+                credential_source: None,
+            })),
+            finish_reason: None,
+            reranked: None,
+            attempts: vec![Attempt {
+                sequence: 1,
+                adapter: "r".into(),
+                model: "m".into(),
+                api_model_id: "m".into(),
+                status: AttemptStatus::Success,
+                duration_ms: 10,
+                tokens: None,
+                cost: None,
+                error: None,
+                fallback_triggered: false,
+                location: Some(ExecutionLocation {
+                    plane,
+                    region: None,
+                }),
+                credential_source: None,
+            }],
+        }
+    }
+
+    /// A cloud call with no known price is never charged $0.
+    #[test]
+    fn an_unpriced_cloud_call_is_never_charged_zero() {
+        use gateway::types::{config::Plane, cost::CostBasis};
+        let resp = served(Plane::Cloud, CostBasis::Unpriced, None, 0);
+        assert_eq!(
+            metered_cost(&resp, 0.05),
+            0.05,
+            "charged the reserved worst case"
+        );
+    }
+
+    /// A cloud call that reported no usage is never charged $0.
+    #[test]
+    fn an_unmetered_cloud_call_is_never_charged_zero() {
+        use gateway::types::{config::Plane, cost::CostBasis};
+        let resp = served(Plane::Cloud, CostBasis::Unmetered, None, 0);
+        assert_eq!(
+            metered_cost(&resp, 0.05),
+            0.05,
+            "charged the reserved worst case"
+        );
+        // The engine's presumption stands when it is the larger figure.
+        let resp = served(Plane::Cloud, CostBasis::Unmetered, None, 80_000);
+        assert_eq!(metered_cost(&resp, 0.05), 0.08);
+    }
+
+    /// A priced call is charged exactly what it cost.
+    #[test]
+    fn a_priced_call_is_charged_its_cost() {
+        use gateway::types::{config::Plane, cost::CostBasis};
+        let resp = served(Plane::Cloud, CostBasis::Priced, Some(0.0123), 12_300);
+        assert_eq!(metered_cost(&resp, 0.05), 0.0123);
+    }
+
+    /// A call served on the local plane costs nothing, whatever the engine knew of its price.
+    #[test]
+    fn a_local_call_is_charged_zero() {
+        use gateway::types::{config::Plane, cost::CostBasis};
+        for basis in [CostBasis::Priced, CostBasis::Unpriced, CostBasis::Unmetered] {
+            let resp = served(Plane::Local, basis, Some(0.0), 0);
+            assert_eq!(metered_cost(&resp, 0.05), 0.0, "{basis:?}");
+        }
     }
 
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from

@@ -8,6 +8,7 @@ declare r record;
 begin
   for r in select * from (values
     ('public', 'budget_holds'),
+    ('governance', 'node_periods'),  -- C3: closed budget periods (written by roll_budget_periods)
     ('core', 'service_accounts'),
     ('core', 'api_keys'),
     ('governance', 'feature_policies'),

@@ -397,6 +397,9 @@ export interface BudgetNode {
 	alert_threshold: number | null
 	/** drop to a free local model when the cap is exhausted. */
 	free_floor_enabled: boolean
+	/** the current period window [start, end): spent_amount is what was spent inside it. */
+	period_started_at?: string
+	period_ends_at?: string
 }
 
 export interface BudgetRequest {

@@ -21,6 +21,8 @@ pub fn run() {
             commands::models::set_default_model,
             commands::models::remove_model,
             commands::models::pull_model,
+            commands::devices::device_pubkey,
+            commands::devices::device_sign_challenge,
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

@@ -42,3 +42,8 @@ tokio            = { version = "1", features = ["rt-multi-thread", "macros", "sy
 # Pinned to the same 0.39 line local-engine already resolves so the tree carries one copy;
 # default features off, only `disk` + `system` (Disks + System/Cpu) as we use.
 sysinfo          = { version = "0.39", default-features = false, features = ["disk", "system"] }
+
+ed25519-dalek = "2"
+getrandom = "0.3"
+base64 = "0.22"
+keyring = "3"

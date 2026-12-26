@@ -148,6 +148,8 @@ pub(crate) fn build_routers(rows: &[RouterRow]) -> HashMap<String, RouterConfig>
                     headers: parse_headers(&r.default_headers_json),
                     // gateway v0.17.0: the router id names its adapter kind, as before.
                     adapter: None,
+                    // gateway v0.18.0 (#237): catalog routers are hosted providers.
+                    plane: Plane::Cloud,
                 },
             )
         })

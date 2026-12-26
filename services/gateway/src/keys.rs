@@ -335,7 +335,9 @@ pub(crate) mod tests {
     use gateway::adapters::AdapterRegistry;
     use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
     use gateway::types::capability::Capability;
-    use gateway::types::config::{ChainEntry, FallbackChainConfig, ModelConfig, RouterConfig};
+    use gateway::types::config::{
+        ChainEntry, FallbackChainConfig, ModelConfig, Plane, RouterConfig,
+    };
     use gateway::types::credential::CredentialSource;
     use gateway::types::error::GatewayError;
     use gateway::types::request::{InferenceRequest, Message, MessageRole, Payload};
@@ -355,6 +357,7 @@ pub(crate) mod tests {
     fn router(api_key_env: Option<&str>) -> RouterConfig {
         RouterConfig {
             adapter: None,
+            plane: Plane::Cloud,
             url: "http://localhost".to_string(),
             api_key_env: api_key_env.map(str::to_string),
             api_key: None,

@@ -1,7 +1,9 @@
 # Seiki Database (Supabase / PostgreSQL)
 
 PostgreSQL schema and seed data managed with `dbd` (DB Deploy).
-No migrations — DDL is applied directly until the first versioned release.
+The design in this directory is the schema; existing databases are brought to it with
+`dbd reconcile` (additive) — see `docs/ops/v1-db-cutover.md` for the v1.0.0 cutover.
+A `dbd snapshot` baseline is committed at each release tag.
 
 ## Prerequisites
 

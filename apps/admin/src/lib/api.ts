@@ -806,10 +806,8 @@ export const api = {
 	// emailed link (or `invite_url` when email is not configured).
 	inviteMember: (email: string, role_id: string) =>
 		gwPost<InviteResult>('/rpc/members/invite', { email, role_id }),
-	memberInvites: () =>
-		gwPost<{ invites: MemberInvite[] }>('/rpc/members/invites', {}),
-	revokeInvite: (invite_id: string) =>
-		gwPost('/rpc/members/revoke-invite', { invite_id }),
+	memberInvites: () => gwPost<{ invites: MemberInvite[] }>('/rpc/members/invites', {}),
+	revokeInvite: (invite_id: string) => gwPost('/rpc/members/revoke-invite', { invite_id }),
 	// Self-service org creation (tenant-less caller). Returns the new tenant id. Caller must
 	// refreshSession() afterwards so the JWT carries the new tenant_id/role_ids.
 	createOrg: (name: string) => gwPost<{ tenant_id: string }>('/rpc/orgs/create', { name }),

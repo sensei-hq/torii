@@ -21,7 +21,7 @@
 //! **The ONE place this must not copy `decide` is the DEADLINE.** See [`answer`].
 
 use crate::cmd::Outcome;
-use crate::cmd::gate::{awaiting_signal, gate_menu};
+use crate::cmd::gate::{AnswerAuthz, AnswerKind, authorize_answer, awaiting_signal, gate_menu};
 use crate::cmd::run::{
     Measured, SignalState, SignalStateAt, not_delivered, signal_state, signal_state_at,
 };
@@ -310,6 +310,24 @@ fn check_human_text_size(text: &str, measured: Measured, what: &str) -> Result<(
 ///
 /// **The answer is redacted before it is size-checked and journaled.** An answer is not a
 /// credential channel; the credential broker is.
+/// [`answer`] with AG-10 authorization: refused answers journal NOTHING.
+#[allow(clippy::too_many_arguments)]
+pub async fn answer_authorized(
+    store: &dyn SchedulerStore,
+    journal: &dyn ExecutionJournal,
+    run: RunId,
+    node: NodeId,
+    text: &str,
+    actor: &str,
+    now: DateTime<Utc>,
+    authz: AnswerAuthz<'_>,
+) -> Result<Outcome, CliError> {
+    answer_inner(store, journal, run, node, text, actor, now, Some(authz)).await
+}
+
+/// The legacy ungated entry (raw append = free text). CLI dispatch uses
+/// [`answer_authorized`].
+#[allow(clippy::too_many_arguments)]
 pub async fn answer(
     store: &dyn SchedulerStore,
     journal: &dyn ExecutionJournal,
@@ -318,6 +336,20 @@ pub async fn answer(
     text: &str,
     actor: &str,
     now: DateTime<Utc>,
+) -> Result<Outcome, CliError> {
+    answer_inner(store, journal, run, node, text, actor, now, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn answer_inner(
+    store: &dyn SchedulerStore,
+    journal: &dyn ExecutionJournal,
+    run: RunId,
+    node: NodeId,
+    text: &str,
+    actor: &str,
+    now: DateTime<Utc>,
+    authz: Option<AnswerAuthz<'_>>,
 ) -> Result<Outcome, CliError> {
     // ---- Pure, before any I/O ---------------------------------------------------------
     // An over-limit or empty answer can never reach the journal, whichever caller got here
@@ -552,6 +584,23 @@ pub async fn answer(
                 )
             },
         ));
+    }
+
+    // AG-10 (#47): authorization before the append — a refusal journals NOTHING.
+    if let Some(authz) = &authz
+        && let Err(reason) = authorize_answer(
+            &events,
+            authz.graph,
+            &node,
+            AnswerKind::Agent,
+            authz.by,
+            authz.authorizer,
+        )
+        .await
+    {
+        return Ok(Outcome::precondition(format!(
+            "not delivered: {reason} — nothing was journaled."
+        )));
     }
 
     // The appended seq is KEPT, not discarded: it is the only thing that can order our row

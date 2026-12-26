@@ -2385,6 +2385,218 @@ pub async fn devices_set_sync_policy(
     (StatusCode::OK, Json(json!({ "ok": true, "id": body.id }))).into_response()
 }
 
+/// #70 self-enroll identity: tenant + actor from claims, with the same
+/// claims-version freshness `authorize` enforces — but NO capability: enrolling
+/// your own desktop at sign-in is not an admin act (`device.manage` governs the
+/// fleet: revoke, sync policy). The signature over the issued nonce is what
+/// proves possession of the device key.
+async fn authed_actor(state: &SharedState, claims: &Claims) -> Result<(Uuid, Uuid), Box<Response>> {
+    let tenant = claims
+        .tenant_id
+        .ok_or_else(|| (StatusCode::FORBIDDEN, "no active tenant").into_response())?;
+    let actor = Uuid::parse_str(&claims.sub)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "bad subject").into_response())?;
+    check_claims_version(&state.pool, claims)
+        .await
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "stale token — re-authenticate").into_response())?;
+    Ok((tenant, actor))
+}
+
+/// `POST /rpc/devices/enroll-nonce` — #70: issue (or replace) the caller's
+/// enrollment challenge. One live nonce per (tenant, profile), TTL
+/// [`crate::devices::ENROLL_NONCE_TTL_MINUTES`]. The desktop signs the returned
+/// hex nonce with its keychain-held Ed25519 key and posts it to enroll.
+pub async fn devices_enroll_nonce(
+    Extension(claims): Extension<Claims>,
+    State(state): State<SharedState>,
+) -> Response {
+    let (tenant, actor) = match authed_actor(&state, &claims).await {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let nonce = crate::devices::new_nonce_hex();
+    let expires_at =
+        chrono::Utc::now() + chrono::Duration::minutes(crate::devices::ENROLL_NONCE_TTL_MINUTES);
+    let write = sqlx::query(
+        "insert into device.enroll_nonces (tenant_id, profile_id, nonce, expires_at) \
+         values ($1, $2, $3, $4) \
+         on conflict (tenant_id, profile_id) \
+         do update set nonce = excluded.nonce, expires_at = excluded.expires_at, \
+                       created_at = now()",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .bind(&nonce)
+    .bind(expires_at)
+    .execute(&state.pool)
+    .await;
+    if let Err(e) = write {
+        tracing::error!("devices_enroll_nonce: {e}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "nonce": nonce, "expires_at": expires_at })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct EnrollDevice {
+    /// Base64 Ed25519 public key (32 bytes) — the device identity. The private
+    /// key never leaves the desktop keychain.
+    pub pubkey: String,
+    pub name: String,
+    pub platform: String,
+    pub app_version: String,
+    /// Base64 Ed25519 signature over the issued nonce's bytes.
+    pub challenge_sig: String,
+}
+
+/// `POST /rpc/devices/enroll` — #70: verify the challenge signature server-side
+/// and insert ONE `device.devices` row for this machine. Re-enrolling with the
+/// same keypair resolves to the SAME device (idempotent relaunch: the row is
+/// returned, `last_seen_at` touched, no duplicate). A bad signature is 403 and
+/// inserts nothing; the nonce survives for a corrected retry until it expires.
+pub async fn devices_enroll(
+    Extension(claims): Extension<Claims>,
+    State(state): State<SharedState>,
+    Json(body): Json<EnrollDevice>,
+) -> Response {
+    let (tenant, actor) = match authed_actor(&state, &claims).await {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let row: Option<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "select nonce, expires_at from device.enroll_nonces \
+         where tenant_id = $1 and profile_id = $2",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((nonce, expires_at)) = row else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "nonce_unknown — request a fresh challenge" })),
+        )
+            .into_response();
+    };
+    if expires_at <= chrono::Utc::now() {
+        let _ = sqlx::query(
+            "delete from device.enroll_nonces where tenant_id = $1 and profile_id = $2",
+        )
+        .bind(tenant)
+        .bind(actor)
+        .execute(&state.pool)
+        .await;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "nonce_expired — request a fresh challenge" })),
+        )
+            .into_response();
+    }
+    if !crate::devices::verify_enrollment(&body.pubkey, &nonce, &body.challenge_sig) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "bad_signature" })),
+        )
+            .into_response();
+    }
+    // Signature proves possession. The nonce is single-use from here.
+    let consume =
+        sqlx::query("delete from device.enroll_nonces where tenant_id = $1 and profile_id = $2")
+            .bind(tenant)
+            .bind(actor)
+            .execute(&state.pool)
+            .await;
+    if let Err(e) = consume {
+        tracing::error!("devices_enroll: nonce consume: {e}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+    }
+    // Idempotent relaunch: this keypair is already enrolled and active.
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "select id from device.devices \
+         where tenant_id = $1 and profile_id = $2 and public_key = $3 and status = 'active'",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .bind(&body.pubkey)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    if let Some(id) = existing {
+        let _ = sqlx::query(
+            "update device.devices set last_seen_at = now() where tenant_id = $1 and id = $2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .execute(&state.pool)
+        .await;
+        return (
+            StatusCode::OK,
+            Json(json!({ "device_id": id, "existing": true })),
+        )
+            .into_response();
+    }
+    let inserted: Result<Uuid, sqlx::Error> = sqlx::query_scalar(
+        "insert into device.devices \
+             (tenant_id, profile_id, name, platform, public_key, app_version, last_seen_at) \
+         values ($1, $2, $3, $4, $5, $6, now()) returning id",
+    )
+    .bind(tenant)
+    .bind(actor)
+    .bind(&body.name)
+    .bind(&body.platform)
+    .bind(&body.pubkey)
+    .bind(&body.app_version)
+    .fetch_one(&state.pool)
+    .await;
+    let id = match inserted {
+        Ok(id) => id,
+        Err(e)
+            if e.as_database_error()
+                .is_some_and(|d| d.code().as_deref() == Some("23505")) =>
+        {
+            // Lost a concurrent-enroll race on the active-pubkey index: the
+            // winner's row IS this device (idempotent by construction).
+            match sqlx::query_scalar::<_, Uuid>(
+                "select id from device.devices \
+                 where tenant_id = $1 and profile_id = $2 and public_key = $3 and status = 'active'",
+            )
+            .bind(tenant)
+            .bind(actor)
+            .bind(&body.pubkey)
+            .fetch_optional(&state.pool)
+            .await
+            {
+                Ok(Some(id)) => {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({ "device_id": id, "existing": true })),
+                    )
+                        .into_response();
+                }
+                _ => {
+                    tracing::error!("devices_enroll: {e}");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+                }
+            }
+        }
+        Err(e) => {
+            tracing::error!("devices_enroll: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+        }
+    };
+    audit(&state, tenant, actor, "device.enrolled", "device", Some(id)).await;
+    (
+        StatusCode::OK,
+        Json(json!({ "device_id": id, "existing": false })),
+    )
+        .into_response()
+}
+
 #[derive(Deserialize)]
 pub struct ConnectRouter {
     /// Router NAME (`catalog.routers.name`), e.g. "openai".
@@ -3641,5 +3853,133 @@ mod tests {
         assert_eq!(set.1["remaining"], 4.0);
         assert_eq!(audited.len(), 1, "{audited:?}");
         assert_eq!(audited[0]["released"], 2.0, "{audited:?}");
+    }
+
+    /// #70: enroll verifies the challenge signature, inserts one device row,
+    /// refuses a bad signature inserting nothing, and resolves a relaunch
+    /// with the same keypair to the SAME device (never a duplicate row).
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn enroll_verifies_signature_is_idempotent_and_refuses_bad_sig() {
+        use axum::extract::{Extension, Json, State};
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        async fn device_count(pool: &PgPool, tenant: Uuid, actor: Uuid) -> i64 {
+            sqlx::query_scalar(
+                "select count(*) from device.devices where tenant_id = $1 and profile_id = $2",
+            )
+            .bind(tenant)
+            .bind(actor)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let actor = Uuid::new_v4();
+        let tenant = create_org(&state, actor).await;
+        let claims_version: i64 =
+            sqlx::query_scalar("select claims_version from core.profiles where id = $1")
+                .bind(actor)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let claims = crate::auth::Claims {
+            sub: actor.to_string(),
+            tenant_id: Some(tenant),
+            role_ids: Vec::new(),
+            claims_version,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        };
+        let key = SigningKey::from_bytes(&[42u8; 32]);
+        let pubkey = B64.encode(key.verifying_key().to_bytes());
+        let enroll = |sig: String| super::EnrollDevice {
+            pubkey: pubkey.clone(),
+            name: "test mac".into(),
+            platform: "macos".into(),
+            app_version: "0.1.1".into(),
+            challenge_sig: sig,
+        };
+        let issue_nonce = |state: crate::state::SharedState, claims: crate::auth::Claims| {
+            let pool = state.pool.clone();
+            async move {
+                let resp = super::devices_enroll_nonce(Extension(claims), State(state)).await;
+                assert_eq!(resp.status(), axum::http::StatusCode::OK);
+                sqlx::query_scalar::<_, String>(
+                    "select nonce from device.enroll_nonces \
+                     where tenant_id = $1 and profile_id = $2",
+                )
+                .bind(tenant)
+                .bind(actor)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        // Bad signature: 403, nothing inserted, nonce survives for a retry.
+        let nonce = issue_nonce(state.clone(), claims.clone()).await;
+        let impostor = SigningKey::from_bytes(&[9u8; 32]);
+        let resp = super::devices_enroll(
+            Extension(claims.clone()),
+            State(state.clone()),
+            Json(enroll(
+                B64.encode(impostor.sign(nonce.as_bytes()).to_bytes()),
+            )),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            device_count(&pool, tenant, actor).await,
+            0,
+            "a bad signature inserts nothing"
+        );
+
+        // Good signature over the same nonce: enrolls.
+        let resp = super::devices_enroll(
+            Extension(claims.clone()),
+            State(state.clone()),
+            Json(enroll(B64.encode(key.sign(nonce.as_bytes()).to_bytes()))),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["existing"], false, "{body}");
+        let device = body["device_id"].as_str().unwrap().to_string();
+        assert_eq!(device_count(&pool, tenant, actor).await, 1);
+
+        // Relaunch: fresh nonce, same keypair → same device, still one row.
+        let nonce = issue_nonce(state.clone(), claims.clone()).await;
+        let resp = super::devices_enroll(
+            Extension(claims.clone()),
+            State(state.clone()),
+            Json(enroll(B64.encode(key.sign(nonce.as_bytes()).to_bytes()))),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["device_id"].as_str().unwrap(), device, "{body}");
+        assert_eq!(body["existing"], true, "{body}");
+        assert_eq!(
+            device_count(&pool, tenant, actor).await,
+            1,
+            "relaunch must not duplicate the device"
+        );
+
+        drop_org(&pool, tenant, actor).await;
     }
 }

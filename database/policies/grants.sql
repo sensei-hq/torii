@@ -61,6 +61,7 @@ begin
     ('governance', 'settings'),
     ('governance', 'platform_allowances'),  -- §12 (c): operator-set via the gateway
     ('device', 'devices'),
+    ('device', 'enroll_nonces'),  -- #70: enrollment challenges (gateway-written)
     ('public', 'document_embeddings'),   -- gateway-produced (ingestion); never client-written
     ('public', 'document_versions'),     -- gateway-produced
     ('public', 'document_assets'),       -- gateway-produced

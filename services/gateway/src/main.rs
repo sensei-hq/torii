@@ -410,6 +410,11 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/apikeys/issue", post(routes::rpc::apikeys_issue))
         .route("/apikeys/revoke", post(routes::rpc::apikeys_revoke))
+        .route(
+            "/devices/enroll-nonce",
+            post(routes::rpc::devices_enroll_nonce),
+        )
+        .route("/devices/enroll", post(routes::rpc::devices_enroll))
         .route("/devices/revoke", post(routes::rpc::devices_revoke))
         .route(
             "/devices/set-sync-policy",

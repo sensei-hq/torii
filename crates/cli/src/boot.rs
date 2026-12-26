@@ -794,6 +794,10 @@ pub struct LightDeps {
     /// `metering.inference_calls` attributed to the run. `None` on the memory backend, which
     /// has no ledger table: a store-less boot stays byte-identical.
     pub metering: Option<Arc<dyn gateway::store::GatewayStore>>,
+    /// AG-10 (#47): the identity-store pool and resolved tenant, for the heavy
+    /// executor's authorizer and operator issuer. `None` on the memory backend.
+    pub pool: Option<sqlx::PgPool>,
+    pub tenant_id: Option<uuid::Uuid>,
 }
 
 impl LightDeps {
@@ -858,12 +862,14 @@ async fn open_stores(env: &EnvConfig) -> Result<Stores, CliError> {
                     scheduler_store: scheduler.clone(),
                     journal: Arc::new(stores.journal),
                     config_source: Arc::new(stores.config),
-                    gateway_config: Some(Arc::new(CatalogGatewayConfigSource::new(pool))),
+                    gateway_config: Some(Arc::new(CatalogGatewayConfigSource::new(pool.clone()))),
                     ranking: Some(ranking),
                     wake_attempts: scheduler,
                     content: Arc::new(stores.content),
                     charges: Some(charges),
                     metering: Some(metering),
+                    pool: Some(pool),
+                    tenant_id: Some(tenant_id),
                 },
                 context: Arc::new(stores.context),
             })
@@ -892,11 +898,76 @@ async fn open_stores(env: &EnvConfig) -> Result<Stores, CliError> {
                     charges: None,
                     // No ledger table to write: the memory backend is the gap by design.
                     metering: None,
+                    pool: None,
+                    tenant_id: None,
                 },
                 context: Arc::new(InMemoryContextStore::new(content)),
             })
         }
     }
+}
+
+/// AG-10 (#47): the answering principal + authorizer for a CLI answer verb.
+/// On Postgres the authorizer is wired and the principal is the operator
+/// (`TORII_USER` + its tenant role, fail-closed when unresolvable); without
+/// `TORII_USER` the fallback attribution string becomes the principal id and
+/// the authorizer refuses it (not a profiles id) — fail closed either way.
+/// Memory backend: no identity store, trust-based (unchanged).
+pub async fn answer_identity(
+    light: &LightDeps,
+    fallback_id: &str,
+) -> Result<
+    (
+        orchestrator_core::Principal,
+        Option<Arc<torii_core::identity::CoreAuthorizer>>,
+    ),
+    CliError,
+> {
+    match &light.pool {
+        Some(pool) => {
+            let authorizer = Arc::new(torii_core::identity::CoreAuthorizer::new(pool.clone()));
+            match user_from_env() {
+                Some(user) => {
+                    let tenant = light
+                        .tenant_id
+                        .expect("a pooled light boot resolved its tenant");
+                    torii_core::identity::resolve_operator_principal(pool, tenant, &user)
+                        .await
+                        .map(|p| (p, Some(authorizer)))
+                        .map_err(|e| CliError::error(format!("{ENV_USER} cannot answer: {e}")))
+                }
+                None => Ok((
+                    orchestrator_core::Principal::new(fallback_id.to_string()),
+                    Some(authorizer),
+                )),
+            }
+        }
+        None => Ok((
+            orchestrator_core::Principal::new(fallback_id.to_string()),
+            None,
+        )),
+    }
+}
+
+/// AG-10 (#47): the run's graph for approver reads — the scheduler store's own
+/// persisted copy. `None` on the memory backend (approvers read OPEN there;
+/// the authorizer is unwired too, so memory behavior is unchanged).
+pub async fn load_run_graph(
+    light: &LightDeps,
+    run: orchestrator_core::RunId,
+) -> Option<orchestrator_core::Graph> {
+    let pool = light.pool.as_ref()?;
+    let tenant = light.tenant_id?;
+    let row: serde_json::Value = sqlx::query_scalar(
+        "select graph from runs.scheduled_runs where tenant_id = $1 and run_id = $2",
+    )
+    .bind(tenant)
+    .bind(run.0)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
+    serde_json::from_value(row).ok()
 }
 
 pub async fn light(env: &EnvConfig) -> Result<LightDeps, CliError> {
@@ -1220,6 +1291,27 @@ pub(crate) async fn heavy_with(
         // catalog's answer cannot change mid-run — while the registry the selector reads
         // for its menu descriptions is the same pinned handle every run uses.
         .with_planner_selector(planner_selector);
+
+    // AG-10 (#47): human answers are authorized against core identities, and runs
+    // this binary submits carry the operator (`TORII_USER`) as their journaled
+    // issuer — the identity the answer APIs fall back to when a gate has no
+    // approver list. Memory backend: no identity store, stays trust-based.
+    if let Some(pool) = &light.pool {
+        executor = executor.with_authorizer(Arc::new(torii_core::identity::CoreAuthorizer::new(
+            pool.clone(),
+        )));
+        if let (Some(user), Some(tenant_id)) = (user_from_env(), light.tenant_id) {
+            match torii_core::identity::resolve_operator_principal(pool, tenant_id, &user).await {
+                Ok(principal) => executor = executor.with_issuer(principal),
+                Err(e) => {
+                    tracing::warn!(
+                        "{ENV_USER} does not resolve to a user of this tenant ({e}); \
+                         runs will carry no issuer"
+                    )
+                }
+            }
+        }
+    }
 
     if let Some(root) = workspace_root {
         executor = executor.with_workspace_root(root);

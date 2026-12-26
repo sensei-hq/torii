@@ -32,6 +32,7 @@ async-trait = "0.1"
 # base64 — H2 API-key encoding + C4 redaction heuristics. (F3 AEAD now lives in the `vault`
 # crate.)
 base64 = "0.22"
+ed25519-dalek = "2"  # #70: device-enrollment signature verification
 # zeroize — name the KEK trait's return type in the GatewayKek provider enum (state.rs).
 zeroize = "1"
 # H2 API-key identity — argon2id hash/verify of high-entropy key secrets (RustCrypto).

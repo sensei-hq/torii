@@ -1,0 +1,29 @@
+# Fly worker app template (AG-11, torii#48): `torii worker serve` beside the API.
+#
+# One app PER TENANT (TORII_TENANT is app-scoped env on Fly): deploy with
+#   fly apps create torii-worker-<tenant-slug>
+#   fly deploy -c fly.worker.toml -a torii-worker-<tenant-slug>
+#   fly secrets set -a torii-worker-<tenant-slug> DATABASE_URL=... TORII_FENCE_VERSION=...
+# and set TORII_TENANT below to the tenant id (or slug) this app serves.
+# See docs/ops/workers.md.
+app = 'torii-worker'
+primary_region = 'iad'
+# `worker serve` handles SIGTERM (drains the in-flight tick) — same contract as the gateway.
+kill_signal = 'SIGTERM'
+kill_timeout = '30s'
+
+[build]
+  dockerfile = 'services/gateway/Dockerfile'
+
+[env]
+  TORII_PROCESS = 'worker'
+  TORII_ENV = 'prod'
+  # The ONE tenant this worker serves — set per tenant app before deploying.
+  TORII_TENANT = ''
+  XDG_CACHE_HOME = '/tmp/.cache'
+
+# No [http_service]: no auto-stop/suspend — the machine runs continuously so due
+# wakes are driven within one tick interval, never stranded at zero machines.
+[[vm]]
+  size = 'shared-cpu-1x'
+  memory = '1gb'

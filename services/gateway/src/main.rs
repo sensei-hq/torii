@@ -317,6 +317,14 @@ async fn main() -> anyhow::Result<()> {
         // page of runs an operator starts from.
         .route("/runs", get(routes::ledger::get_runs))
         .route("/runs/{id}", get(routes::ledger::get_run))
+        // AG-16 (#51): the HTTP run API — submit as caller, SSE events, cancel, HITL.
+        .route("/agents/run", post(routes::agents::submit_run))
+        .route("/agents/run/{id}", get(routes::agents::get_run))
+        .route("/agents/run/{id}/events", get(routes::agents::run_events))
+        .route("/agents/run/{id}/cancel", post(routes::agents::cancel_run))
+        .route("/agents/run/{id}/decide", post(routes::agents::decide_run))
+        .route("/agents/run/{id}/signal", post(routes::agents::signal_run))
+        .route("/agents/run/{id}/answer", post(routes::agents::answer_run))
         .route("/budgets", get(routes::ledger::get_budgets))
         .route("/apikeys", get(routes::ledger::get_apikeys))
         .route("/connections", get(routes::ledger::get_connections))
@@ -420,6 +428,7 @@ async fn main() -> anyhow::Result<()> {
             "/devices/set-sync-policy",
             post(routes::rpc::devices_set_sync_policy),
         )
+        .route("/registry/publish", post(routes::agents::publish_registry))
         .route("/members/invite", post(routes::rpc::members_invite))
         .route("/members/invites", post(routes::rpc::members_list_invites))
         .route(

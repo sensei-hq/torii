@@ -9,14 +9,10 @@ use crate::cmd::run::{NoWakeAttemptCounts, WakeAttemptCounts};
 use crate::errors::{CliError, redact_url};
 use crate::ranking::{self, CatalogRanking, RankingResolver};
 use orchestrator::DecisionPlannerSelector;
-use orchestrator::agent::tools::{
-    FsReadTool, FsWriteReconciler, FsWriteTool, ReconcileRegistry, ShellTool, ToolRegistry,
-};
-use orchestrator::{Executor, Scheduler, WakeRetryPolicy};
+use orchestrator::{Scheduler, WakeRetryPolicy};
 use orchestrator_core::{
     Clock, ConfigSource, ConfigStore, ContentStore, ContextStore, ExecutionJournal,
-    OrchestratorError, PatternRedactor, PlannerSelector, RegistryHandle, RulePlannerSelector,
-    RunId, SchedulerStore, SystemClock,
+    OrchestratorError, PlannerSelector, RegistryHandle, RulePlannerSelector, RunId, SchedulerStore,
 };
 use orchestrator_store::{
     FilesystemConfigSource, InMemoryConfigStore, InMemoryContentStore, InMemoryContextStore,
@@ -25,7 +21,7 @@ use orchestrator_store::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use torii_core::events::{DEFAULT_EVENT_BUFFER, RunEventSink, RunEvents};
+use torii_core::events::RunEvents;
 use torii_core::registry::RegistryReloader;
 
 pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
@@ -681,39 +677,6 @@ pub fn init_tracing() {
 /// the ONLY place a completely broken gateway config is caught, before a worker
 /// boots happily and then terminally fails every run it wakes with zero signal.
 ///
-/// The message names the routers that WERE present but produced no adapter (not
-/// just "check your config"): a generic "check the router names and API keys"
-/// misdirects an operator whose config is otherwise correct but names an
-/// unsupported/skipped router (e.g. `bedrock`, which `register_cloud_from_config`
-/// deliberately never registers from config alone) — they would re-verify valid
-/// values and stay stuck. Naming the actual routers makes any future skipped-router
-/// case self-diagnosing instead of needing its own bespoke message.
-// Guards `heavy()`; tested directly below without a live provider.
-fn require_adapters(
-    registered: &[String],
-    configured_routers: &[String],
-    gateway_config: &str,
-) -> Result<(), CliError> {
-    if registered.is_empty() {
-        let detail = if configured_routers.is_empty() {
-            "it has no routers configured at all".to_string()
-        } else {
-            format!(
-                "it configured {} but none produced a working adapter — an unsupported or \
-                 not-yet-wired router (e.g. `bedrock`, which requires explicit AWS SDK setup \
-                 and is never registered from config alone) is silently skipped, not reported \
-                 as an error",
-                configured_routers.join(", ")
-            )
-        };
-        return Err(CliError::error(format!(
-            "{gateway_config} registered no provider adapters: {detail}. Every model call would \
-             fail, and a worker would terminally fail every run it wakes."
-        )));
-    }
-    Ok(())
-}
-
 /// `RegistryHandle::from_source` succeeds on an EMPTY registry (a fresh database,
 /// or one nobody has pushed config to yet, is a perfectly valid — if useless —
 /// registry). A worker with zero agents cannot do useful work; refusing loud at
@@ -958,16 +921,7 @@ pub async fn load_run_graph(
 ) -> Option<orchestrator_core::Graph> {
     let pool = light.pool.as_ref()?;
     let tenant = light.tenant_id?;
-    let row: serde_json::Value = sqlx::query_scalar(
-        "select graph from runs.scheduled_runs where tenant_id = $1 and run_id = $2",
-    )
-    .bind(tenant)
-    .bind(run.0)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()?;
-    serde_json::from_value(row).ok()
+    torii_core::scheduler_boot::load_run_graph(pool, tenant, run).await
 }
 
 pub async fn light(env: &EnvConfig) -> Result<LightDeps, CliError> {
@@ -1184,169 +1138,69 @@ pub(crate) async fn heavy_with(
     };
     tracing::info!(planner_selector = %selector_summary, "planner selector wired");
 
-    // `Gateway::new` is the low-level, hand-wired constructor (an empty adapter
-    // registry). `FacadeBuilder` is the composition root that actually registers a
-    // provider adapter per router in the config — the point of reading this file at
-    // all — so it is what boots a gateway that can reach a real model. Its `build()`
-    // is infallible by design (a bad router is logged and skipped), so `registered`
-    // is captured from the shared, Arc-backed registry BEFORE `build()` consumes the
-    // builder, and checked right after.
-    let configured_routers: Vec<String> = gw_config.routers.keys().cloned().collect();
-    let gateway_chains = gw_config.chains.clone();
-    let gateway_pricing = kernel::types::config::GatewayConfig {
-        chains: gw_config.chains.clone(),
-        models: gw_config.models.clone(),
-        ..Default::default()
-    };
-    let builder = gateway::FacadeBuilder::new(gw_config);
-    let registered = builder.registry().clone();
-    let facade = builder.build().await;
-    require_adapters(&registered.list().await, &configured_routers, &gw_source)?;
-    // System One §9.2: the executor's calls are ledger rows, not journal state only. The
-    // engine's own write is best-effort and bounded, so a sick store still cannot hold a run.
-    // A store-less boot (the memory backend) is unchanged — `facade.gateway` with no store
-    // records nothing, exactly as before.
-    let gateway = match light.metering.clone() {
-        Some(store) => Arc::new(facade.gateway.with_store(store)),
-        None => Arc::new(facade.gateway),
-    };
-
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    // AG-18: hooks on EVERY drive. This executor is the only one the binary builds, and both
-    // drivers (`worker serve`, `run submit`'s inline drive) take it from here — the light-tier
-    // verbs (`signal`, `gate`, `agent`, `tool`, `wake`) only append and `force_wake`, they
-    // never drive. A drive WITHOUT hooks that honoured a decision would leave no
-    // `DecisionHookFired` marker, so the next hooked drive would report that decision late.
-    let (sink, events) = RunEventSink::bounded(DEFAULT_EVENT_BUFFER);
-    let mut executor = Executor::new(gateway, light.journal.clone(), fence)
-        .with_hooks(sink)
-        // AG-5: the global `Map` fan-out ceiling (TORII_MAP_CONCURRENCY, default 8).
-        .with_concurrency(drive.map_concurrency)
-        // AG-5: retry a transient provider failure (TORII_TRANSIENT_ATTEMPTS, default 3 — ON;
-        // see `DEFAULT_TRANSIENT_ATTEMPTS` for why torii overrides the gateway's off).
-        .with_max_transient_attempts(drive.transient_attempts)
-        .with_content_store(light.content.clone())
-        .with_context_store(context)
-        .with_registry_handle(handle.clone())
-        // A production binary defaults SECURE: s2 leaves the redactor off in the
-        // library to stay byte-identical, but here it is unconditional and there is
-        // deliberately no --no-redact flag.
-        .with_redactor(Arc::new(PatternRedactor::default()))
-        .with_clock(clock.clone())
-        // The built-in tools the config-declared ToolSpecs promise the model (fs
-        // read/write + shell). Safe unconditionally: `fs_read`/`fs_write` refuse
-        // loud without `ToolContext.workspace_root`, and `shell` refuses loud
-        // without a wired sandbox (both below) — registering them never widens
-        // what a run can actually do. Without this, an agent that emits a
-        // config-declared `fs_write` call passes the s1 permission gate (an
-        // unknown executable tool has empty `Permissions`, which trivially
-        // "covers" anything) and then hard-fails `UnknownTool` — a burned turn,
-        // not a graceful refusal.
-        .with_tools(Arc::new(
-            ToolRegistry::default()
-                .with_tool(Arc::new(FsReadTool))
-                .with_tool(Arc::new(FsWriteTool))
-                .with_tool(Arc::new(ShellTool)),
-        ))
-        // SP-OPS-1.5. Without this the binary shipped two Mutation tools and ZERO
-        // reconcilers, so a crash between an `fs_write`'s intent and its record left the
-        // run in doubt forever: `reconcile_in_doubt` fell to `Indeterminate`, the pause
-        // carried a NULL `next_wake` so no timer woke it, and `force_wake` only
-        // re-reconciled to `Indeterminate` again. `fs_write` is idempotent (truncate-and-
-        // replace), so the correct verdict is simply to let it re-run.
-        //
-        // `shell` is deliberately absent: an arbitrary command is not idempotent and
-        // nothing generic can decide whether it applied, so it still parks for a human.
-        // That is a real remaining gap, not an oversight.
-        .with_reconcilers(Arc::new(
-            ReconcileRegistry::default().with_provider("fs_write", Arc::new(FsWriteReconciler)),
-        ))
-        // SP-REG-0. Without this, `PlannerRef::Select` is DEAD in the shipped binary:
-        // `expand.rs` refuses a second time on `self.selector == None`, immediately
-        // after the empty-candidates refusal, so no amount of registry content can
-        // make a `Select` node work. Every `with_planner_selector` call in the
-        // workspace was in `executor/tests.rs` — the suite was entirely green while
-        // the feature could not run.
-        //
-        // `RulePlannerSelector::new(None)` and not `LlmPlannerSelector`: it is pure and
-        // spends no tokens (it prefers a configured default when that default is among
-        // the candidates, else takes `candidates.first()` over the order
-        // `Executor::planner_candidates` produced — marked first, then by name),
-        // whereas the LLM selector costs a model call per expand. Choosing to spend
-        // tokens on planner selection is the implementer's call, not a default.
-        //
-        // `None` here is now deliberate rather than a gap. SP-REG-3 supplies the
-        // designation from the REGISTRY instead: an agent authored `default_planner:
-        // true` is ordered FIRST by `Executor::planner_candidates`, so this selector's
-        // `candidates.first()` picks it without a constructor argument. Reading it there
-        // rather than here is the point — `with_planner_selector` is set-once and
-        // `pinned` never touches `self.selector`, so a marker resolved at boot would be
-        // a process-scoped snapshot OUTSIDE the config fence, and a `config push` could
-        // never move it.
-        //
-        // §8.2 adds one opt-in step away from that default and no further: with
-        // `TORII_PLANNER_SELECTOR=decision` the choice becomes a metered decision, and the
-        // measured ranking resolved above rides along as its order. The order is a boot
-        // snapshot by design — it is resolved once per run per category because the
-        // catalog's answer cannot change mid-run — while the registry the selector reads
-        // for its menu descriptions is the same pinned handle every run uses.
-        .with_planner_selector(planner_selector);
-
+    // AG-16 (#51): executor+scheduler assembly lives in torii-core
+    // (`scheduler_boot::build_scheduler`) — the same construction the gateway
+    // service's HTTP run API drives. This boot keeps env policy, the registry
+    // validation above, and identity resolution; the builder wires the rest.
+    //
     // AG-10 (#47): human answers are authorized against core identities, and runs
     // this binary submits carry the operator (`TORII_USER`) as their journaled
-    // issuer — the identity the answer APIs fall back to when a gate has no
-    // approver list. Memory backend: no identity store, stays trust-based.
-    if let Some(pool) = &light.pool {
-        executor = executor.with_authorizer(Arc::new(torii_core::identity::CoreAuthorizer::new(
-            pool.clone(),
-        )));
-        if let (Some(user), Some(tenant_id)) = (user_from_env(), light.tenant_id) {
+    // issuer. Memory backend: no identity store, stays trust-based.
+    let authorizer = light.pool.as_ref().map(|pool| {
+        Arc::new(torii_core::identity::CoreAuthorizer::new(pool.clone()))
+            as Arc<dyn orchestrator_core::Authorizer>
+    });
+    let issuer = match (&light.pool, user_from_env(), light.tenant_id) {
+        (Some(pool), Some(user), Some(tenant_id)) => {
             match torii_core::identity::resolve_operator_principal(pool, tenant_id, &user).await {
-                Ok(principal) => executor = executor.with_issuer(principal),
+                Ok(principal) => Some(principal),
                 Err(e) => {
                     tracing::warn!(
                         "{ENV_USER} does not resolve to a user of this tenant ({e}); \
                          runs will carry no issuer"
-                    )
+                    );
+                    None
                 }
             }
         }
-    }
-
-    if let Some(root) = workspace_root {
-        executor = executor.with_workspace_root(root);
-        #[cfg(target_os = "macos")]
-        {
-            executor = executor.with_sandbox(Arc::new(orchestrator::agent::sandbox::MacosSandbox));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            executor = executor.with_sandbox(Arc::new(orchestrator::agent::sandbox::LinuxSandbox));
-        }
-    }
-
-    // AG-3: the operator's wake-retry policy (TORII_WAKE_*, gateway defaults when unset).
-    // AG-5: and the lease after which a `waking` claim's worker counts as lost.
-    let scheduler = Scheduler::new(
-        light.scheduler_store.clone(),
-        executor,
-        light.journal.clone(),
-        clock.clone(),
+        _ => None,
+    };
+    let boot = torii_core::scheduler_boot::build_scheduler(
+        torii_core::scheduler_boot::SchedulerStores {
+            scheduler_store: light.scheduler_store.clone(),
+            journal: light.journal.clone(),
+            content: light.content.clone(),
+            context: context.clone(),
+            config_source: light.config_source.clone(),
+        },
+        gw_config,
+        torii_core::scheduler_boot::SchedulerBootOpts {
+            fence,
+            issuer,
+            authorizer,
+            planner_selector: Some(planner_selector),
+            preloaded_handle: Some(handle),
+            metering: light.metering.clone(),
+            workspace_root: workspace_root.map(|p| p.to_path_buf()),
+            wake_retry,
+            wake_lease: drive.wake_lease,
+            map_concurrency: drive.map_concurrency,
+            transient_attempts: drive.transient_attempts,
+        },
     )
-    .with_wake_retry(wake_retry)
-    .with_lease(drive.wake_lease);
+    .await?;
     // AG-5: the SAME handle the executor holds (clones share one lock), following the same
     // store `config push` writes — so a reload is what the next drive pins.
     let source: Arc<dyn ConfigSource> = light.config_source.clone();
-    let registry = RegistryReloader::new(handle, source);
+    let registry = RegistryReloader::new(boot.handle.clone(), source);
     Ok(HeavyDeps {
         light,
-        scheduler,
-        clock,
-        events,
+        scheduler: boot.scheduler,
+        clock: boot.clock,
+        events: boot.events.expect("run events not yet taken"),
         registry,
-        gateway_chains,
-        gateway_pricing,
+        gateway_chains: boot.chains,
+        gateway_pricing: boot.pricing,
         gateway_source: gw_source,
     })
 }
@@ -2686,51 +2540,6 @@ mod tests {
             "{}",
             err.message
         );
-    }
-
-    /// FIX 1: `FacadeBuilder::build` never fails on a bad router — this is the only
-    /// place a completely misconfigured gateway is caught. No live provider needed:
-    /// the check is pure over the already-registered adapter ids.
-    #[test]
-    fn heavy_refuses_a_gateway_config_that_registered_no_adapters() {
-        let err = require_adapters(&[], &[], "/tmp/gateway.json").expect_err("must refuse");
-        assert_eq!(err.code, crate::errors::EXIT_ERROR);
-        assert!(err.message.contains("gateway.json"), "{}", err.message);
-        assert!(
-            err.message.contains("no provider adapters"),
-            "{}",
-            err.message
-        );
-        assert!(
-            err.message.contains("no routers configured"),
-            "an EMPTY config must say so, not misdirect toward router names/keys: {}",
-            err.message
-        );
-    }
-
-    /// Minor 3 (re-review of `6c71703`): a config that named a router which produced
-    /// no adapter (e.g. `bedrock`, deliberately skipped — see `facade.rs`) must be
-    /// told WHICH router, not just "check the router names and API keys" — the
-    /// operator's names and keys may already be correct for a case torii can't wire.
-    #[test]
-    fn heavy_names_the_configured_routers_that_produced_no_adapter() {
-        let err = require_adapters(&[], &["bedrock".to_string()], "/tmp/gateway.json")
-            .expect_err("must refuse");
-        assert!(
-            err.message.contains("bedrock"),
-            "must name the skipped router: {}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn a_gateway_config_with_at_least_one_adapter_is_accepted() {
-        require_adapters(
-            &["anthropic".to_string()],
-            &["anthropic".to_string()],
-            "/tmp/gateway.json",
-        )
-        .expect("at least one adapter is enough");
     }
 
     /// FIX 7: an empty registry is a VALID registry (`from_source` succeeds on a

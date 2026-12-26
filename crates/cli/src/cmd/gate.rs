@@ -37,8 +37,9 @@ use crate::errors::CliError;
 use crate::render;
 use chrono::{DateTime, Utc};
 use orchestrator_core::{
-    ExecutionJournal, GateOption, GateOutcome, JournalEvent, LoopGateOption, NodeId,
-    OrchestratorError, RunId, RunStatus, SchedulerStore, Seq,
+    Authorizer, ExecutionJournal, GateOption, GateOutcome, GateSpec, Graph, JournalEvent,
+    LoopGateOption, NodeId, NodeKind, OrchestratorError, Principal, RunId, RunStatus,
+    SchedulerStore, Seq,
 };
 
 /// The three verbs of `run gate`. `approve` and `reject` are sugar for `decide --option
@@ -259,6 +260,117 @@ pub fn decision_of(action: GateAction) -> Decision {
 // takes its arguments the same way. The three that would be grouped (option/actor/note)
 // are not a domain concept on their own; they are the decision's three fields, and naming
 // them here is what makes the call sites readable.
+/// Which answer verb is being authorized — mirrors the gateway executor's
+/// `AnswerKind`, for reading the right node's approver list and no other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnswerKind {
+    Gate,
+    LoopGate,
+    Signal,
+    Agent,
+}
+
+/// AG-10 (#47): who is answering, who validates them, and the graph their
+/// approver list is read from. `graph: None` (memory backend, or a store that
+/// cannot name the graph) reads as an OPEN approver list — the authorizer
+/// check, when wired, still runs.
+pub struct AnswerAuthz<'a> {
+    pub by: &'a Principal,
+    pub authorizer: Option<&'a (dyn Authorizer + 'a)>,
+    pub graph: Option<&'a Graph>,
+}
+
+/// The approver list answering `kind` over `node` reads — `None` when the graph,
+/// the node, or the list itself is absent (OPEN, today's behavior for every
+/// pre-#193 graph). Kind mismatches cannot reach here: each caller validated
+/// the node's kind from the journal before the append this guards.
+fn approvers_for(graph: &Graph, node: &NodeId, kind: AnswerKind) -> Option<Vec<Principal>> {
+    let node = graph.nodes.iter().find(|n| &n.id == node)?;
+    let list = match (kind, &node.kind) {
+        (AnswerKind::Gate, NodeKind::HumanGate { approvers, .. }) => approvers,
+        (AnswerKind::Signal, NodeKind::AwaitSignal { approvers, .. }) => approvers,
+        (AnswerKind::Agent, NodeKind::Agent { approvers, .. }) => approvers,
+        (
+            AnswerKind::LoopGate,
+            NodeKind::Loop {
+                gate: GateSpec::Human { approvers, .. },
+                ..
+            },
+        ) => approvers,
+        _ => return None,
+    };
+    list.clone()
+}
+
+/// AG-10 (#47): authorize an answer BEFORE anything is journaled — the rule the
+/// gateway executor's answer APIs enforce (`authorize_answer`): a wired
+/// authorizer must validate the principal; then no list admits any validated
+/// principal, and a list admits only exact `(id, role)` matches plus the run's
+/// issuer (by id, from the journal's `RunStarted`). A refusal here means the
+/// caller journals NOTHING — the run's journal length is unchanged.
+pub(crate) async fn authorize_answer(
+    events: &[(Seq, JournalEvent)],
+    graph: Option<&Graph>,
+    node: &NodeId,
+    kind: AnswerKind,
+    by: &Principal,
+    authorizer: Option<&(dyn Authorizer + '_)>,
+) -> Result<(), String> {
+    if let Some(authorizer) = authorizer
+        && authorizer.authorize(by).await.is_err()
+    {
+        return Err(format!("{by:?} is not a validated torii identity"));
+    }
+    let approvers = graph.and_then(|g| approvers_for(g, node, kind));
+    let issuer = events.iter().find_map(|(_, e)| match e {
+        JournalEvent::RunStarted { issuer, .. } => issuer.clone(),
+        _ => None,
+    });
+    let admitted = match approvers {
+        None => true,
+        Some(list) => list.contains(by) || issuer.as_ref().is_some_and(|i| i.id == by.id),
+    };
+    if admitted {
+        Ok(())
+    } else {
+        Err(format!(
+            "{by:?} is not on this node's approver list and is not the run's issuer"
+        ))
+    }
+}
+
+/// [`decide`] with AG-10 authorization: the answer is authorized (see
+/// [`authorize_answer`]) before anything is journaled; a refusal journals
+/// nothing. `actor` remains the journaled attribution string.
+#[allow(clippy::too_many_arguments)]
+pub async fn decide_authorized(
+    store: &dyn SchedulerStore,
+    journal: &dyn ExecutionJournal,
+    run: RunId,
+    node: NodeId,
+    option: &str,
+    actor: &str,
+    note: Option<&str>,
+    now: DateTime<Utc>,
+    authz: AnswerAuthz<'_>,
+) -> Result<Outcome, CliError> {
+    decide_inner(
+        store,
+        journal,
+        run,
+        node,
+        option,
+        actor,
+        note,
+        now,
+        Some(authz),
+    )
+    .await
+}
+
+/// The legacy ungated entry: a raw journal append remains free text — anyone who
+/// can reach the journal can write any `actor`. The CLI dispatch uses
+/// [`decide_authorized`]; this stays for library callers and existing tests.
 #[allow(clippy::too_many_arguments)]
 pub async fn decide(
     store: &dyn SchedulerStore,
@@ -269,6 +381,21 @@ pub async fn decide(
     actor: &str,
     note: Option<&str>,
     now: DateTime<Utc>,
+) -> Result<Outcome, CliError> {
+    decide_inner(store, journal, run, node, option, actor, note, now, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decide_inner(
+    store: &dyn SchedulerStore,
+    journal: &dyn ExecutionJournal,
+    run: RunId,
+    node: NodeId,
+    option: &str,
+    actor: &str,
+    note: Option<&str>,
+    now: DateTime<Utc>,
+    authz: Option<AnswerAuthz<'_>>,
 ) -> Result<Outcome, CliError> {
     // A node id is operator-supplied free text and every message below echoes it back to
     // a terminal, so control characters are collapsed for DISPLAY — a raw newline or an
@@ -627,6 +754,29 @@ pub async fn decide(
     // `note` is `None` on the loop arm by construction — the refusal above rejects a
     // `--note` on this kind rather than dropping it — so the field's absence here loses
     // nothing an operator supplied.
+    // AG-10 (#47): authorization rides the same append — checked here, after every
+    // validation above and before the event exists, so a refusal journals NOTHING.
+    if let Some(authz) = &authz {
+        let kind = match &menu {
+            PublishedMenu::Human(_) => AnswerKind::Gate,
+            PublishedMenu::Loop(_) => AnswerKind::LoopGate,
+        };
+        if let Err(reason) = authorize_answer(
+            &events,
+            authz.graph,
+            &node,
+            kind,
+            authz.by,
+            authz.authorizer,
+        )
+        .await
+        {
+            return Ok(Outcome::precondition(format!(
+                "not delivered: {reason} — nothing was journaled."
+            )));
+        }
+    }
+
     let event = match menu {
         PublishedMenu::Human(_) => JournalEvent::GateDecided {
             node: node.clone(),
@@ -3253,5 +3403,178 @@ pub(crate) mod tests {
             "…which is the opposite of the loop gate's residue: {}",
             out.text
         );
+    }
+
+    // ---- AG-10 (#47) slice 2: authorized decisions -----------------------------------
+
+    fn gate_graph(approvers: Option<Vec<orchestrator_core::Principal>>) -> Graph {
+        Graph {
+            nodes: vec![orchestrator_core::Node {
+                id: release(),
+                kind: orchestrator_core::NodeKind::HumanGate {
+                    options: vec![gopt("ship", GateOutcome::Complete)],
+                    timeout: None,
+                    approvers,
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    /// AG-10 Done-when (torii half): an answer from a user neither on the list nor
+    /// the issuer is refused, and NOTHING is journaled.
+    #[tokio::test]
+    async fn an_unauthorized_decision_is_refused_and_journals_nothing() {
+        let run = RunId(uuid::Uuid::new_v4());
+        let s = paused_store(run, None).await;
+        let j = gate_journal(run, &release(), None, &["ship"]).await;
+        let graph = gate_graph(Some(vec![orchestrator_core::Principal::with_role(
+            "alice", "ops",
+        )]));
+        let mallory = orchestrator_core::Principal::with_role("mallory", "ops");
+
+        let out = decide_authorized(
+            &s,
+            &j,
+            run,
+            release(),
+            "ship",
+            "mallory",
+            None,
+            now(),
+            AnswerAuthz {
+                by: &mallory,
+                authorizer: None,
+                graph: Some(&graph),
+            },
+        )
+        .await
+        .expect("no hard error");
+
+        assert_eq!(out.code, EXIT_PRECONDITION, "{}", out.text);
+        assert!(
+            out.text.contains("approver list") && out.text.contains("nothing was journaled"),
+            "the refusal must name authorization and the empty journal: {}",
+            out.text
+        );
+        assert!(
+            journaled_decisions(&j, run, &release()).await.is_empty(),
+            "a refused decision journals NOTHING"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_principal_and_the_issuer_are_admitted() {
+        let run = RunId(uuid::Uuid::new_v4());
+        let s = paused_store(run, None).await;
+        let j = gate_journal(run, &release(), None, &["ship"]).await;
+        j.append(
+            run,
+            JournalEvent::RunStarted {
+                version: "1".into(),
+                budget: None,
+                money_budget: None,
+                issuer: Some(orchestrator_core::Principal::with_role("issuer-1", "owner")),
+            },
+        )
+        .await
+        .unwrap();
+        let graph = gate_graph(Some(vec![orchestrator_core::Principal::with_role(
+            "alice", "ops",
+        )]));
+
+        // On the list, exact (id, role) match.
+        let alice = orchestrator_core::Principal::with_role("alice", "ops");
+        let out = decide_authorized(
+            &s,
+            &j,
+            run,
+            release(),
+            "ship",
+            "alice",
+            None,
+            now(),
+            AnswerAuthz {
+                by: &alice,
+                authorizer: None,
+                graph: Some(&graph),
+            },
+        )
+        .await
+        .expect("no hard error");
+        assert_eq!(out.code, EXIT_OK, "{}", out.text);
+
+        // The issuer, by id alone (role differs — the issuer match is id-only).
+        let issuer = orchestrator_core::Principal::with_role("issuer-1", "viewer");
+        let out = decide_authorized(
+            &s,
+            &j,
+            run,
+            release(),
+            "ship",
+            "issuer-1",
+            None,
+            now(),
+            AnswerAuthz {
+                by: &issuer,
+                authorizer: None,
+                graph: Some(&graph),
+            },
+        )
+        .await
+        .expect("no hard error");
+        assert_eq!(out.code, EXIT_OK, "{}", out.text);
+        assert_eq!(journaled_decisions(&j, run, &release()).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_authorizer_refusal_blocks_even_a_listed_principal() {
+        struct RefuseAll;
+        #[async_trait::async_trait]
+        impl orchestrator_core::Authorizer for RefuseAll {
+            async fn authorize(
+                &self,
+                _principal: &orchestrator_core::Principal,
+            ) -> Result<(), orchestrator_core::OrchestratorError> {
+                Err(orchestrator_core::OrchestratorError::InvalidGraph(
+                    "unknown identity".into(),
+                ))
+            }
+        }
+
+        let run = RunId(uuid::Uuid::new_v4());
+        let s = paused_store(run, None).await;
+        let j = gate_journal(run, &release(), None, &["ship"]).await;
+        let graph = gate_graph(Some(vec![orchestrator_core::Principal::with_role(
+            "alice", "ops",
+        )]));
+        let alice = orchestrator_core::Principal::with_role("alice", "ops");
+        let refuse = RefuseAll;
+
+        let out = decide_authorized(
+            &s,
+            &j,
+            run,
+            release(),
+            "ship",
+            "alice",
+            None,
+            now(),
+            AnswerAuthz {
+                by: &alice,
+                authorizer: Some(&refuse),
+                graph: Some(&graph),
+            },
+        )
+        .await
+        .expect("no hard error");
+
+        assert_eq!(out.code, EXIT_PRECONDITION, "{}", out.text);
+        assert!(
+            out.text.contains("not a validated torii identity"),
+            "{}",
+            out.text
+        );
+        assert!(journaled_decisions(&j, run, &release()).await.is_empty());
     }
 }

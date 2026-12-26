@@ -649,13 +649,27 @@ async fn dispatch(cli: Cli) -> Result<Outcome, CliError> {
                 // journal, nothing else. An operator must be able to answer a waiting run
                 // from a box with no gateway config and no model credentials.
                 let d = boot::light(&env).await?;
-                cmd::run::signal(
+                // AG-10 (#47): authorized delivery — the decider is validated and
+                // checked against the node's approver list / the run's issuer
+                // before anything is journaled.
+                let (by, authorizer) =
+                    boot::answer_identity(&d, &cmd::gate::actor_or_user("")).await?;
+                let graph = boot::load_run_graph(&d, run).await;
+                let authz = cmd::gate::AnswerAuthz {
+                    by: &by,
+                    authorizer: authorizer
+                        .as_ref()
+                        .map(|a| &**a as &(dyn orchestrator_core::Authorizer + '_)),
+                    graph: graph.as_ref(),
+                };
+                cmd::run::signal_authorized(
                     d.scheduler_store.as_ref(),
                     d.journal.as_ref(),
                     run,
                     orchestrator_core::NodeId(node),
                     payload,
                     chrono::Utc::now(),
+                    authz,
                 )
                 .await
             }
@@ -678,7 +692,17 @@ async fn dispatch(cli: Cli) -> Result<Outcome, CliError> {
                 // nothing else. An operator must be able to answer a waiting run from a
                 // box with no gateway config and no model credentials.
                 let d = boot::light(&env).await?;
-                cmd::gate::decide(
+                // AG-10 (#47): authorized decision (see the signal arm).
+                let (by, authorizer) = boot::answer_identity(&d, &actor).await?;
+                let graph = boot::load_run_graph(&d, run).await;
+                let authz = cmd::gate::AnswerAuthz {
+                    by: &by,
+                    authorizer: authorizer
+                        .as_ref()
+                        .map(|a| &**a as &(dyn orchestrator_core::Authorizer + '_)),
+                    graph: graph.as_ref(),
+                };
+                cmd::gate::decide_authorized(
                     d.scheduler_store.as_ref(),
                     d.journal.as_ref(),
                     run,
@@ -687,6 +711,7 @@ async fn dispatch(cli: Cli) -> Result<Outcome, CliError> {
                     &actor,
                     d0.note.as_deref(),
                     chrono::Utc::now(),
+                    authz,
                 )
                 .await
             }
@@ -706,7 +731,17 @@ async fn dispatch(cli: Cli) -> Result<Outcome, CliError> {
                 // else. An operator must be able to answer a waiting run from a box with no
                 // gateway config and no model credentials.
                 let d = boot::light(&env).await?;
-                cmd::human::answer(
+                // AG-10 (#47): authorized answer (see the signal arm).
+                let (by, authorizer) = boot::answer_identity(&d, &actor).await?;
+                let graph = boot::load_run_graph(&d, run).await;
+                let authz = cmd::gate::AnswerAuthz {
+                    by: &by,
+                    authorizer: authorizer
+                        .as_ref()
+                        .map(|a| &**a as &(dyn orchestrator_core::Authorizer + '_)),
+                    graph: graph.as_ref(),
+                };
+                cmd::human::answer_authorized(
                     d.scheduler_store.as_ref(),
                     d.journal.as_ref(),
                     run,
@@ -714,6 +749,7 @@ async fn dispatch(cli: Cli) -> Result<Outcome, CliError> {
                     &a.text,
                     &actor,
                     chrono::Utc::now(),
+                    authz,
                 )
                 .await
             }

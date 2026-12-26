@@ -907,6 +907,69 @@ async fn open_stores(env: &EnvConfig) -> Result<Stores, CliError> {
     }
 }
 
+/// AG-10 (#47): the answering principal + authorizer for a CLI answer verb.
+/// On Postgres the authorizer is wired and the principal is the operator
+/// (`TORII_USER` + its tenant role, fail-closed when unresolvable); without
+/// `TORII_USER` the fallback attribution string becomes the principal id and
+/// the authorizer refuses it (not a profiles id) — fail closed either way.
+/// Memory backend: no identity store, trust-based (unchanged).
+pub async fn answer_identity(
+    light: &LightDeps,
+    fallback_id: &str,
+) -> Result<
+    (
+        orchestrator_core::Principal,
+        Option<Arc<torii_core::identity::CoreAuthorizer>>,
+    ),
+    CliError,
+> {
+    match &light.pool {
+        Some(pool) => {
+            let authorizer = Arc::new(torii_core::identity::CoreAuthorizer::new(pool.clone()));
+            match user_from_env() {
+                Some(user) => {
+                    let tenant = light
+                        .tenant_id
+                        .expect("a pooled light boot resolved its tenant");
+                    torii_core::identity::resolve_operator_principal(pool, tenant, &user)
+                        .await
+                        .map(|p| (p, Some(authorizer)))
+                        .map_err(|e| CliError::error(format!("{ENV_USER} cannot answer: {e}")))
+                }
+                None => Ok((
+                    orchestrator_core::Principal::new(fallback_id.to_string()),
+                    Some(authorizer),
+                )),
+            }
+        }
+        None => Ok((
+            orchestrator_core::Principal::new(fallback_id.to_string()),
+            None,
+        )),
+    }
+}
+
+/// AG-10 (#47): the run's graph for approver reads — the scheduler store's own
+/// persisted copy. `None` on the memory backend (approvers read OPEN there;
+/// the authorizer is unwired too, so memory behavior is unchanged).
+pub async fn load_run_graph(
+    light: &LightDeps,
+    run: orchestrator_core::RunId,
+) -> Option<orchestrator_core::Graph> {
+    let pool = light.pool.as_ref()?;
+    let tenant = light.tenant_id?;
+    let row: serde_json::Value = sqlx::query_scalar(
+        "select graph from runs.scheduled_runs where tenant_id = $1 and run_id = $2",
+    )
+    .bind(tenant)
+    .bind(run.0)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
+    serde_json::from_value(row).ok()
+}
+
 pub async fn light(env: &EnvConfig) -> Result<LightDeps, CliError> {
     Ok(open_stores(env).await?.light)
 }

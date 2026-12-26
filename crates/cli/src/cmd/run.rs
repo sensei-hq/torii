@@ -1409,6 +1409,24 @@ pub fn parse_payload(s: &str) -> Result<serde_json::Value, String> {
 /// **The payload is redacted before it is size-checked and journaled** (§6.4/§6.5) — see
 /// `render::redact_payload` and `Measured`. **A signal is not a credential channel;
 /// the credential broker is.**
+/// [`signal`] with AG-10 authorization: refused answers journal NOTHING, and an
+/// admitted one records the decider's principal id on the row.
+#[allow(clippy::too_many_arguments)]
+pub async fn signal_authorized(
+    store: &dyn SchedulerStore,
+    journal: &dyn ExecutionJournal,
+    run: RunId,
+    node: NodeId,
+    payload: serde_json::Value,
+    now: DateTime<Utc>,
+    authz: crate::cmd::gate::AnswerAuthz<'_>,
+) -> Result<Outcome, CliError> {
+    signal_inner(store, journal, run, node, payload, now, Some(authz)).await
+}
+
+/// The legacy ungated entry (raw append = free text, no decider recorded). CLI
+/// dispatch uses [`signal_authorized`].
+#[allow(clippy::too_many_arguments)]
 pub async fn signal(
     store: &dyn SchedulerStore,
     journal: &dyn ExecutionJournal,
@@ -1416,6 +1434,19 @@ pub async fn signal(
     node: NodeId,
     payload: serde_json::Value,
     now: DateTime<Utc>,
+) -> Result<Outcome, CliError> {
+    signal_inner(store, journal, run, node, payload, now, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn signal_inner(
+    store: &dyn SchedulerStore,
+    journal: &dyn ExecutionJournal,
+    run: RunId,
+    node: NodeId,
+    payload: serde_json::Value,
+    now: DateTime<Utc>,
+    authz: Option<crate::cmd::gate::AnswerAuthz<'_>>,
 ) -> Result<Outcome, CliError> {
     // Pure, before any I/O: an over-limit payload can never reach the journal, whichever
     // caller got here. `dispatch` rejects it earlier still (via `parse_payload`, before a
@@ -1567,6 +1598,23 @@ pub async fn signal(
         ));
     }
 
+    // AG-10 (#47): authorization before the append — a refusal journals NOTHING.
+    if let Some(authz) = &authz
+        && let Err(reason) = crate::cmd::gate::authorize_answer(
+            &events,
+            authz.graph,
+            &node,
+            crate::cmd::gate::AnswerKind::Signal,
+            authz.by,
+            authz.authorizer,
+        )
+        .await
+    {
+        return Ok(Outcome::precondition(format!(
+            "not delivered: {reason} — nothing was journaled."
+        )));
+    }
+
     // The appended seq is KEPT, not discarded: it is the only thing that can order our
     // row against a terminal marker the post-check may find. See `SignalStateAt`.
     let appended = journal
@@ -1577,8 +1625,9 @@ pub async fn signal(
                 // Already redacted, above — the value checked against the cap and the
                 // value written are the same bytes.
                 payload,
-                // gateway v0.17.0 (#193): no principal is recorded for an operator delivery yet.
-                actor: None,
+                // AG-10 (#47): the authorized decider's principal id, when the
+                // authorized path delivered this (legacy path records none).
+                actor: authz.as_ref().map(|a| a.by.id.clone()),
             },
         )
         .await
@@ -8441,5 +8490,93 @@ pub(crate) mod tests {
             .text;
         assert!(!text.contains("reconcile"), "{text}");
         assert!(!json.contains("spend_unrecorded"), "{json}");
+    }
+
+    // ---- AG-10 (#47) slice 2: authorized signals --------------------------------------
+
+    fn signal_graph(
+        approvers: Option<Vec<orchestrator_core::Principal>>,
+    ) -> orchestrator_core::Graph {
+        orchestrator_core::Graph {
+            nodes: vec![orchestrator_core::Node {
+                id: gate(),
+                kind: orchestrator_core::NodeKind::AwaitSignal {
+                    timeout: None,
+                    key: None,
+                    approvers,
+                },
+                deps: vec![],
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unauthorized_signal_is_refused_and_journals_nothing() {
+        let run = RunId(uuid::Uuid::new_v4());
+        let s = paused_store(run, None).await;
+        let j = awaiting_journal(run, &gate(), None).await;
+        let graph = signal_graph(Some(vec![orchestrator_core::Principal::with_role(
+            "alice", "ops",
+        )]));
+        let mallory = orchestrator_core::Principal::with_role("mallory", "ops");
+
+        let out = signal_authorized(
+            &s,
+            &j,
+            run,
+            gate(),
+            approved(),
+            now(),
+            crate::cmd::gate::AnswerAuthz {
+                by: &mallory,
+                authorizer: None,
+                graph: Some(&graph),
+            },
+        )
+        .await
+        .expect("no hard error");
+
+        assert_eq!(out.code, EXIT_PRECONDITION, "{}", out.text);
+        assert!(
+            journaled_signals(&j, run, &gate()).await.is_empty(),
+            "a refused signal journals NOTHING"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_authorized_signal_records_the_decider() {
+        let run = RunId(uuid::Uuid::new_v4());
+        let s = paused_store(run, None).await;
+        let j = awaiting_journal(run, &gate(), None).await;
+        let graph = signal_graph(None);
+        let alice = orchestrator_core::Principal::new("alice");
+
+        let out = signal_authorized(
+            &s,
+            &j,
+            run,
+            gate(),
+            approved(),
+            now(),
+            crate::cmd::gate::AnswerAuthz {
+                by: &alice,
+                authorizer: None,
+                graph: Some(&graph),
+            },
+        )
+        .await
+        .expect("no hard error");
+
+        assert_eq!(out.code, EXIT_OK, "{}", out.text);
+        let actor = j
+            .load(run)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                JournalEvent::SignalReceived { actor, .. } => actor,
+                _ => None,
+            });
+        assert_eq!(actor.as_deref(), Some("alice"), "the decider is recorded");
     }
 }

@@ -134,6 +134,10 @@ jobs:
         run: bash database/ci/bootstrap.sh
       - name: Test (torii-cli, torii-core, torii-orchestrator-store, tools — with the database)
         run: cargo test -p torii-cli -p torii-core -p torii-orchestrator-store -p tools
+      # #75: the gateway's DB-backed tests (budget wiring, BYOK, RAG, chat smoke) are
+      # #[ignore]d locally; they run here against the bootstrapped schema.
+      - name: Test (torii-gateway — DB-backed, include-ignored)
+        run: cargo test -p torii-gateway -- --include-ignored
       - name: SQL security + logic suite
         run: bash database/tests/run.sh
 

@@ -5,6 +5,7 @@
 	import { DesktopShell } from '@torii/ui'
 	import { session } from '@torii/core'
 	import { api } from '$lib/api'
+	import { enrollThisDevice } from '$lib/devices'
 
 	let { children } = $props()
 	const user = $derived(session.user ?? { name: 'Member', role: 'member' })
@@ -13,6 +14,10 @@
 	// gateway exposes tenant_name / until whoami resolves — never a fabricated org).
 	let workspace = $state({ mark: 'W', name: 'Workspace', sub: 'workspace' })
 	onMount(async () => {
+		// #70: register this machine in the tenant fleet (idempotent — same
+		// keypair resolves to the same device row). Best-effort: never block
+		// the shell on enrollment, but log failures so a broken row is visible.
+		enrollThisDevice().catch((e) => console.warn('[devices] enrollment failed:', e))
 		try {
 			const w = await api.whoami()
 			if (w.tenant_name)

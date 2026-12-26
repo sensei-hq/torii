@@ -17,6 +17,17 @@
 	let me = $state(null)
 	/** @type {import('$lib/api').ApiKey[]} */
 	let keys = $state([])
+	/** pending member invites (#69) — degraded to [] when the caller lacks member.manage */
+	/** @type {import('$lib/api').MemberInvite[]} */
+	let invites = $state([])
+	let inviteEmail = $state('')
+	let inviteRoleId = $state('')
+	let inviting = $state(false)
+	let inviteBusy = $state('') // invite id currently being revoked
+	/** one-time invite link, only when the email could not be sent — shown once, then cleared */
+	/** @type {import('$lib/api').InviteResult | null} */
+	let revealedInvite = $state(null)
+	let inviteCopied = $state(false)
 	let error = $state('')
 	let loading = $state(true)
 	let busy = $state('')
@@ -34,15 +45,18 @@
 		try {
 			// Budgets ride their own capability (budget.read) — a denial or an unseeded tree must
 			// NOT blank the RBAC below, so it degrades to an empty tree in its own slot.
-			const [o, k, b] = await Promise.all([
+			const [o, k, b, inv] = await Promise.all([
 				api.org(),
 				api.apikeys(),
-				api.budgets().catch(() => ({ nodes: [], requests: [] }))
+				api.budgets().catch(() => ({ nodes: [], requests: [] })),
+				api.memberInvites().catch(() => ({ invites: [] }))
 			])
 			members = o.members
 			roles = o.roles
 			capabilities = o.capabilities
 			keys = k.keys
+			invites = inv.invites
+			if (!inviteRoleId) inviteRoleId = o.roles.find((r) => r.key === 'member')?.id ?? ''
 			orgTreeState.load(b.nodes)
 			me = await api.whoami()
 		} catch (e) {
@@ -182,6 +196,51 @@
 	// looked up the same way as anyone else's: find their row in `members` by profile id.
 	const myRoles = $derived(members.find((m) => m.id === me?.sub)?.roles ?? [])
 	const isOwner = $derived(myRoles.includes('owner'))
+
+	/** Invite a member by email + role (#69). Server-guarded (member.manage + subset). */
+	async function invite() {
+		const email = inviteEmail.trim()
+		if (!email || !inviteRoleId || inviting) return
+		inviting = true
+		error = ''
+		inviteCopied = false
+		try {
+			const res = await api.inviteMember(email, inviteRoleId)
+			inviteEmail = ''
+			// Email not configured → the one-time link is the inviter's to share (reveal-once).
+			revealedInvite = res.invite_url ? res : null
+			await load()
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e)
+		} finally {
+			inviting = false
+		}
+	}
+
+	/** Revoke a pending invite — it can no longer be redeemed. @param {string} id */
+	async function revokeInvite(id) {
+		if (inviteBusy) return
+		inviteBusy = id
+		error = ''
+		try {
+			await api.revokeInvite(id)
+			await load()
+		} catch (e) {
+			error = e instanceof Error ? e.message : String(e)
+		} finally {
+			inviteBusy = ''
+		}
+	}
+
+	async function copyInvite() {
+		if (!revealedInvite?.invite_url) return
+		try {
+			await navigator.clipboard.writeText(revealedInvite.invite_url)
+			inviteCopied = true
+		} catch {
+			inviteCopied = false
+		}
+	}
 
 	/** roles a member does NOT already hold (candidates to assign) */
 	/** @param {import('$lib/api').Member} m */
@@ -416,6 +475,78 @@
 							pad="py-8"
 						/>
 					{/if}
+				</div>
+				<!-- invite by email (#69): member.manage-guarded server-side -->
+				<div class="border-t border-paper-edge px-4 py-3" data-invite-form>
+					<form
+						class="flex flex-wrap items-center gap-2"
+						onsubmit={(e) => {
+							e.preventDefault()
+							invite()
+						}}
+					>
+						<input
+							type="email"
+							required
+							bind:value={inviteEmail}
+							placeholder="colleague@company.com"
+							aria-label="Email to invite"
+							class="min-w-56 flex-1 rounded-md border border-paper-edge bg-paper px-2.5 py-1.5 text-sm text-ink"
+						/>
+						<select
+							bind:value={inviteRoleId}
+							aria-label="Role to invite as"
+							class="rounded-md border border-paper-edge bg-paper px-2 py-1.5 text-xs text-ink-soft"
+						>
+							{#each roles as r (r.id)}
+								<option value={r.id}>{r.name}</option>
+							{/each}
+						</select>
+						<button
+							type="submit"
+							disabled={inviting || !inviteEmail.trim() || !inviteRoleId}
+							class="rounded-md border border-paper-edge bg-paper px-3 py-1.5 text-xs font-medium text-ink hover:bg-paper-mute disabled:opacity-40"
+						>
+							{inviting ? 'Inviting…' : 'Invite'}
+						</button>
+					</form>
+					{#if revealedInvite?.invite_url}
+						<div class="mt-2 flex flex-wrap items-center gap-2 text-xs text-ink-soft">
+							<span>Email isn't configured — share this one-time link:</span>
+							<code class="max-w-full truncate rounded bg-paper-mute px-2 py-1 font-mono"
+								>{revealedInvite.invite_url}</code
+							>
+							<button
+								type="button"
+								onclick={copyInvite}
+								class="rounded-md border border-paper-edge px-2 py-1 hover:bg-paper-mute"
+							>
+								{inviteCopied ? 'Copied' : 'Copy'}
+							</button>
+						</div>
+					{/if}
+					{#each invites as inv (inv.invite_id)}
+						<div
+							class="mt-2 flex items-center gap-2 text-sm text-ink-soft"
+							data-invite-row
+						>
+							<span class="truncate">{inv.email}</span>
+							{#if inv.role_key}<Chip tone="mute">{inv.role_key}</Chip>{/if}
+							<span class="text-xs text-ink-faint"
+								>expires {fmtDate(inv.expires_at)}</span
+							>
+							<button
+								type="button"
+								onclick={() => revokeInvite(inv.invite_id)}
+								disabled={inviteBusy === inv.invite_id}
+								data-revoke-invite={inv.invite_id}
+								aria-label={`Revoke invite for ${inv.email}`}
+								class="ml-auto rounded-md border border-paper-edge px-2 py-1 text-xs hover:bg-paper-mute hover:text-danger disabled:opacity-40"
+							>
+								Revoke
+							</button>
+						</div>
+					{/each}
 				</div>
 			</Card>
 

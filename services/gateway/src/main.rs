@@ -420,6 +420,12 @@ async fn main() -> anyhow::Result<()> {
             "/devices/set-sync-policy",
             post(routes::rpc::devices_set_sync_policy),
         )
+        .route("/members/invite", post(routes::rpc::members_invite))
+        .route("/members/invites", post(routes::rpc::members_list_invites))
+        .route(
+            "/members/revoke-invite",
+            post(routes::rpc::members_revoke_invite),
+        )
         .route("/rbac/assign-role", post(routes::rpc::rbac_assign_role))
         .route("/rbac/unassign-role", post(routes::rpc::rbac_unassign_role))
         .route("/rbac/create-role", post(routes::rpc::rbac_create_role))

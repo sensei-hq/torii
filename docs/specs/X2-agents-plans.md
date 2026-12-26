@@ -23,7 +23,7 @@ Multi-step automation for Torii: **ReAct agents** (reason → tool → observe l
 - Own the **design-only collaborative-doc-edit surfaces** (comment threads, suggestion/correction review, a **chat-to-edit** panel where the user chats and an agent performs the edits, per-doc collaborators owner/editor/commenter/viewer) — mockup-review item 20. The C5 spec designs the same surfaces from the document-center side; X2 owns the **agent-driven edit runtime** that powers them in v2.
 - Design the **v2 interaction-intelligence go-between** affordances (query rewrite/decompose/HyDE, clarifying questions, learned preferences) as non-functional surfaces — the runtime is C6 §3b/§6, shipped with X2 in v2.
 
-**Explicitly out of v1 scope (v2 runtime):** the ReAct execution loop, plan/task persistence & execution, real HITL routing/approval enforcement, agent-driven document mutations, the go-between optimizer runtime, and any `/v1/agents`/`/v1/plans` backend endpoint. **The ENTIRE Workflows module — agent AND non-agent "flow" workflows — is v2** (confirmed 2026-07-23): in v1 **no** workflow of any kind runs or persists. The screens are design-only "v2 preview"; "Run now"/create/edit are disabled or mockup-local (`localStorage`) only, never hitting F1/PostgREST/an RPC. (Update the mockups so the interactive non-agent flow builder is also gated as preview, not a live v1 feature — mockup-review Q1.)
+**Explicitly out of v1 scope (v2 runtime):** the ReAct execution loop, plan/task persistence & execution, real HITL routing/approval enforcement, agent-driven document mutations, the go-between optimizer runtime, and any `/v1/plans` backend endpoint (`/v1/agents/run` itself shipped 2026-12-26 under AG-16 torii#51 — see the HTTP section note; the ReAct/agent-def surface above remains v2). **The ENTIRE Workflows module — agent AND non-agent "flow" workflows — is v2** (confirmed 2026-07-23): in v1 **no** workflow of any kind runs or persists. The screens are design-only "v2 preview"; "Run now"/create/edit are disabled or mockup-local (`localStorage`) only, never hitting F1/PostgREST/an RPC. (Update the mockups so the interactive non-agent flow builder is also gated as preview, not a live v1 feature — mockup-review Q1.)
 
 **Depends-on / enables:** see the header. In v1, X2 depends only on the W-plane (screens + design system). In v2 it composes C1 (execute), C4 (governance + tool-egress redaction, DECISIONS §2 W5), C5 (retrieval + doc runtime), C6 (signal capture + go-between), X1 (MCP/tool invocation under allow-list), and C3 (per-step budget reserve). It **enables** the v2 collaborative-editing runtime (§3a) and the v2 interaction-intelligence go-between (§3b).
 
@@ -121,6 +121,13 @@ POST /rpc/hitl/approve | /rpc/hitl/deny                   # cap: the step's requ
 POST /rpc/docs/apply-agent-edit                          # cap: per-doc collaborator editor → documents/doc_suggestions (§3a)
 POST /rpc/docs/comment | /rpc/docs/suggest               # doc_comments / doc_suggestions
 ```
+
+> **Implemented 2026-12-26 (AG-16, torii#51):** the run endpoints above shipped against the
+> orchestrator *graph* API (not this ReAct sketch): `POST /v1/agents/run {run_id?, graph,
+> budget_tokens?, budget_usd?}` issued as the caller, `GET .../run/{id}` + SSE `.../events`,
+> `POST .../cancel`, and HITL `POST .../decide|signal|answer` under DECISIONS §12(a)/#47
+> authorization, plus `POST /rpc/registry/publish`. Executor wiring is shared with the CLI via
+> `torii_core::scheduler_boot`. The `/v1/plans` and `/rpc/agents*` lines remain v2 design.
 
 **Rust traits (v2, in `services/gateway`, composing the `sensei-*` engine):**
 

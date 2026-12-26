@@ -47,8 +47,9 @@ ARG GIT_SHA=unknown
 ENV GIT_SHA=$GIT_SHA
 
 RUN sed -i -E 's#"apps/desktop/src-tauri",[[:space:]]*##' Cargo.toml && \
-    cargo build --release -p torii-gateway && \
-    cp target/release/torii-gateway /torii-gateway
+    cargo build --release -p torii-gateway -p torii-cli && \
+    cp target/release/torii-gateway /torii-gateway && \
+    cp target/release/torii /torii-cli
 
 # ---- runtime ---------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
@@ -56,10 +57,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates libssl3 && rm -rf /var/lib/apt/lists/* && \
     useradd -r -u 10001 torii
 COPY --from=builder /torii-gateway /usr/local/bin/torii-gateway
+# AG-16/AG-11 (#51/#48): the same image runs the worker (`torii worker serve`) beside the
+# API — TORII_PROCESS=worker selects it in the entrypoint below (fly.worker.toml).
+COPY --from=builder /torii-cli /usr/local/bin/torii
 USER torii
 # Bind 0.0.0.0 so the platform proxy can reach the container; PORT from the host (Fly 8080).
 # XDG_CACHE_HOME: dbd's GitHub-tarball cache (startup auto-provision) needs a writable dir; the
 # `torii` user has no HOME, so point it at /tmp (world-writable).
 ENV HOST=0.0.0.0 PORT=8080 TORII_ENV=prod XDG_CACHE_HOME=/tmp/.cache
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/torii-gateway"]
+ENTRYPOINT ["/bin/sh", "-c", "if [ \"$TORII_PROCESS\" = \"worker\" ]; then exec /usr/local/bin/torii worker serve \"$@\"; else exec /usr/local/bin/torii-gateway \"$@\"; fi", "--"]

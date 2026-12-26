@@ -1,3 +1,4 @@
+pub mod agents; // AG-16 (#51): HTTP run API — submit/events/cancel/HITL over /v1/agents/run
 pub mod analytics; // O2: analytics read model (/v1/analytics/*) — spend/plane-split/overview/…
 pub mod ask; // C1/C4: grounded Ask — RAG generation with citations (/v1/spaces, /v1/spaces/:id/ask)
 pub mod chat;

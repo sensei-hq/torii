@@ -526,15 +526,10 @@
 						</div>
 					{/if}
 					{#each invites as inv (inv.invite_id)}
-						<div
-							class="mt-2 flex items-center gap-2 text-sm text-ink-soft"
-							data-invite-row
-						>
+						<div class="mt-2 flex items-center gap-2 text-sm text-ink-soft" data-invite-row>
 							<span class="truncate">{inv.email}</span>
 							{#if inv.role_key}<Chip tone="mute">{inv.role_key}</Chip>{/if}
-							<span class="text-xs text-ink-faint"
-								>expires {fmtDate(inv.expires_at)}</span
-							>
+							<span class="text-xs text-ink-faint">expires {fmtDate(inv.expires_at)}</span>
 							<button
 								type="button"
 								onclick={() => revokeInvite(inv.invite_id)}

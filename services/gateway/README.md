@@ -10,7 +10,8 @@ engine, and persists every call. (Module: [`docs/modules/C1-gateway-service.md`]
    from `catalog.routers` / `catalog.models` / `catalog.model_endpoints` / `catalog.chains` +
    `catalog.chain_models` (the platform tenant's) →
    `Gateway::new(config, adapters, breaker)` with the cloud adapters + (if Ollama is up) the local
-   `ollama` adapter → `refresh_router_keys(env)` injects provider keys.
+   `ollama` adapter → `refresh_router_keys(env)` injects operator provider keys, only for the
+   routers the operator allows (see [Provider credentials](#provider-credentials)).
 2. **Auth** — a tower middleware validates the JWT against the Supabase **JWKS**
    (`$PUBLIC_SUPABASE_URL/auth/v1/.well-known/jwks.json`, RS256/ES256) and extracts `tenant_id` / `role`
    claims. HS256 fallback if `SUPABASE_JWT_SECRET` is set. `/v1/*` is gated; `/health` is open.
@@ -24,7 +25,8 @@ engine, and persists every call. (Module: [`docs/modules/C1-gateway-service.md`]
 # env (values are git-ignored; the local Supabase DB is postgres:postgres@127.0.0.1:54322)
 export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:54322/postgres
 export PUBLIC_SUPABASE_URL=http://127.0.0.1:54321
-export ANTHROPIC_API_KEY=... OPENAI_API_KEY=...        # BYOK; resolved per router.api_key_env_var
+export ANTHROPIC_API_KEY=... OPENAI_API_KEY=...        # operator keys, per router.api_key_env_var
+export TORII_OPERATOR_KEY_ROUTERS='*'                   # dev opt-in: let them serve every tenant
 # optional: export SUPABASE_JWT_SECRET=...             # enables the HS256 fallback
 
 cargo run -p torii-gateway                              # listens on 127.0.0.1:8787
@@ -33,6 +35,84 @@ curl -s localhost:8787/health                           # {"status":"ok"}
 
 Config comes from the seeded DB (`dbd apply && dbd import` from `database/`). `GET /v1/status` (authed)
 shows the assembled routers/models/adapters.
+
+## Provider credentials
+
+A tenant's call is served on the tenant's **own** provider credential (BYOK, F3 vault — connected in
+Connections), on a router that needs no key (e.g. local `ollama`), or on the **operator's** env key
+(`router.api_key_env_var`) only for routers named in `TORII_OPERATOR_KEY_ROUTERS`:
+
+| `TORII_OPERATOR_KEY_ROUTERS` | Operator env keys serve tenants on |
+|---|---|
+| unset / empty (default, production) | no router |
+| `anthropic,openai` | the named routers |
+| `*` (dev opt-in) | every router |
+
+Routers outside the allowance have their `api_key_env` cleared at boot and are excluded per request
+for tenants without a credential of their own, so no call reaches them on an operator key. When no
+router is left, `/v1/chat`, `/v1/chat/stream`, `/v1/ask` and the tool loop answer
+`403 {"code":"provider_not_connected"}` (DECISIONS §12 (c)). The boot log reports the allowance and how
+many key-requiring routers have an operator key (`keys: operator-key allowance: none; 0/N …`). Each
+call's stored trace records whose credential served every attempt (`credential_source`: `caller` or
+`operator`), never the value. The C6 judge (`POST /v1/judge` and the auto-judge) is a tenant call
+like `/v1/chat`: it runs on the tenant's own credentials and within its platform allowance. RAG
+embeddings carry no tenant to charge, so they are never served on an operator key: every router the
+allowance covers is excluded from them (point `TORII_EMBED_CHAIN` at a keyless router).
+
+### Platform allowance
+
+On a router the allowance covers, the operator's key serves a tenant only within the tenant's
+**platform allowance** (`governance.platform_allowances`, USD): before the call, its worst-case
+estimate is reserved against `amount - spent - reserved` in one conditional UPDATE; if that does not
+cover it, the operator-key routers are excluded from the call, and a call left with nothing to serve
+it answers `403 {"code":"platform_allowance_exhausted"}`. After the call the hold settles with the
+cost the operator key actually served (a call on the tenant's own key or a keyless router charges
+nothing); an operator-served call whose cost is unknown (an unpriced model, or no usage reported)
+is charged the whole hold. A call abandoned before it settles (the client disconnects) settles on
+drop and is charged the whole hold, since the provider may already have served it. A tenant with no
+allowance row reads as $0.
+
+The operator (a member of the platform tenant holding `budget.write`) reads and sets a tenant's
+allowance with `POST /rpc/platform/allowances/get` `{tenant_id}` (amount, spent, reserved, remaining)
+and `POST /rpc/platform/allowances/set` `{tenant_id, amount, release_holds?}`; each change is audited
+in the tenant as `platform.allowance.set` with the new and previous amounts. `release_holds: true`
+sets `reserved` to 0, for holds left by a gateway that stopped mid-call (holds do not expire on their
+own); the amount released is in the audit row. Anyone else gets 403.
+
+A call refused for want of a usable provider (`provider_not_connected`,
+`platform_allowance_exhausted`, `credential_service_unavailable`) is recorded in the tenant's audit
+log as `inference.refused`, with the code as `data.code`.
+
+### New self-serve orgs
+
+`POST /rpc/orgs/create` seeds a new org with two operator settings, both $0 when unset (an invalid
+value is logged and read as $0):
+
+| Setting | Seeds |
+|---|---|
+| `TORII_NEW_ORG_ROOT_CAP_USD` | the root budget's **finite** hard cap (never uncapped); the owner raises it in Budgets |
+| `TORII_TRIAL_ALLOWANCE_USD` | the org's platform allowance (the trial amount) |
+
+With the defaults, a new org without a provider of its own makes no paid call: the first answer is
+`402 budget_exceeded` until the owner gives the root budget room, then `403 provider_not_connected`
+(or `platform_allowance_exhausted` where operator keys are allowed) until a provider is connected.
+The boot log reports both (`new orgs: root budget $…, platform allowance $…`).
+
+When a tenant's credentials cannot be used — the vault fails to read or decrypt them, or BYOK is off on
+the instance because no KEK resolved at boot — a call that would otherwise be refused answers
+`503 {"code":"credential_service_unavailable"}` instead, since connecting a provider would not help.
+
+A provider limit reported on a tenant's own credential (a 401, exhausted credits, a rate limit on that
+key) stays with that credential: after the call, the endpoint lockout its failed attempts left is
+cleared, so the endpoint keeps serving other tenants (`keys::execute_for_tenant`).
+
+**Running more than one machine.** The decrypted-credential cache is per process, and a credential
+write (connect / rotate / revoke in Connections) invalidates it only on the machine that served the
+write. A tenant with no credentials yet is never cached as such, so its first connected provider is
+used everywhere on the next call. Once a tenant has credentials cached on a machine, a later change
+to them — another provider added, a key rotated or revoked — reaches that machine only after a
+restart. Until the cache is invalidated across instances, deploy the gateway as a single machine
+(Fly: one machine in the app) or restart machines after credential changes.
 
 ## Verified end-to-end
 
@@ -87,8 +167,6 @@ scope authz, descriptor, no-secret-surface).
   `analytics_refresh_mviews()` / periodic `analytics_rollup_reconcile()` schedule isn't running yet;
   refresh is on-demand. Enable `pg_cron` (or wire the scheduled-job runner) in the deploy env.
 
-- **F3 key vault** — provider keys are read from **env** (`router.api_key_env_var`), not the encrypted
-  `router_credentials` AES-GCM vault. Replace the env resolver with vault decryption (`// TODO(F3)` in `keys.rs`).
 - **Cloud provider seed audit** — several seeded `api_model_id`s were placeholders and some `api_base_url`s
   wrong (e.g. the ollama base doubled `/v1`). The local (ollama→gemma) path is corrected + verified; the
   cloud routers still need a full audit of real provider model ids / base URLs.

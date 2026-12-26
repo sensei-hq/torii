@@ -69,11 +69,11 @@ pub async fn post_judge(
     for a in body.answers.into_iter().take(MAX_ANSWERS) {
         let est = crate::budgets::estimate(200, 512);
         let score = match crate::budgets::reserve(&state.pool, tenant, node, est, None).await {
-            // The judge call runs with its hold: committed or released even if the request goes away.
             Ok(hold) => {
-                let (st, question) = (state.clone(), body.question.clone());
+                let (st, tenant, question, content) =
+                    (state.clone(), tenant, body.question.clone(), a.content);
                 let call = async move {
-                    crate::judge::execute_judge(&st, &question, &a.content)
+                    crate::judge::execute_judge(&st, tenant, &question, &content)
                         .await
                         .ok_or(())
                 };

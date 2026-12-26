@@ -361,26 +361,176 @@ pub(crate) async fn auto_fallback_enabled(state: &SharedState, tenant: Option<Uu
 }
 
 /// F3 BYOK: overlay the caller-tenant's decrypted vault keys onto the request as the
-/// per-call `credentials` override (the engine prefers them over the platform/env key
-/// per router). **Fail-safe** — no tenant, an empty map, or a vault error leaves the
-/// request on platform keys; a bad BYOK setup never denies inference.
+/// per-call `credentials` override (the engine presents them for their routers), then restrict
+/// the request to the routers the tenant can be served on ([`crate::keys::TenantRouterPolicy`]):
+/// those it has a credential for, keyless ones, and ones the operator allowance covers. No
+/// tenant, an empty map, a vault error, or tenant credentials disabled leaves the request with
+/// no tenant credentials, so a key-requiring router outside the allowance is never selected —
+/// the call is refused ([`engine_error`]) rather than run on the operator's key.
 pub(crate) async fn inject_tenant_credentials(
     state: &SharedState,
     tenant: Option<Uuid>,
     ireq: &mut InferenceRequest,
-) {
-    let Some(tenant) = tenant else { return };
+) -> TenantCredentials {
+    let lookup = match tenant {
+        Some(tenant) => overlay_tenant_credentials(state, tenant, ireq).await,
+        None => CredentialLookup::Resolved,
+    };
+    TenantCredentials {
+        excluded: state.router_policy.restrict(ireq),
+        allowance_exhausted: false,
+        lookup,
+    }
+}
+
+/// Run a tenant's call ([`execute_within_allowance`]) and record a call refused for want of a
+/// usable provider in the tenant's audit log (`inference.refused`, with the [`refusal_code`]
+/// as `data.code`). Every user-facing tenant call path (`/v1/chat`, its stream and tool turns,
+/// `/v1/ask`) runs through here, after [`inject_tenant_credentials`].
+pub(crate) async fn execute_tenant_call(
+    state: &SharedState,
+    claims: &Claims,
+    tenant: Uuid,
+    ireq: &mut InferenceRequest,
+    creds: &mut TenantCredentials,
+    estimate: f64,
+) -> Result<InferenceResponse, gateway::types::error::GatewayError> {
+    let result = execute_within_allowance(state, tenant, ireq, creds, estimate).await;
+    if let Some(code) = result.as_ref().err().and_then(|e| refusal_code(e, creds)) {
+        crate::routes::rpc::audit_data(
+            state,
+            tenant,
+            Uuid::parse_str(&claims.sub).ok(),
+            "inference.refused",
+            "tenant",
+            Some(tenant),
+            serde_json::json!({ "code": code }),
+        )
+        .await;
+    }
+    result
+}
+
+/// Run a tenant's call on the engine, holding the operator's keys to the tenant's platform
+/// allowance (DECISIONS §12 (c)). When the request could reach a router on an operator key, its
+/// worst-case `estimate` is reserved against the allowance first; if the allowance cannot cover
+/// it (or cannot be read), those routers are excluded and `creds` records why, so a refusal
+/// names the remedy. The hold is settled with the cost the operator key actually served. Every
+/// engine call made for a tenant runs through here — [`execute_tenant_call`] and the quality
+/// judge (`crate::judge`) — after [`inject_tenant_credentials`].
+pub(crate) async fn execute_within_allowance(
+    state: &SharedState,
+    tenant: Uuid,
+    ireq: &mut InferenceRequest,
+    creds: &mut TenantCredentials,
+    estimate: f64,
+) -> Result<InferenceResponse, gateway::types::error::GatewayError> {
+    let operator_routers = state.router_policy.operator_routers(ireq);
+    let mut hold = None;
+    if !operator_routers.is_empty() {
+        match crate::allowance::Hold::reserve(&state.pool, tenant, estimate).await {
+            Ok(Some(reserved)) => hold = Some(reserved),
+            Ok(None) => {
+                crate::keys::TenantRouterPolicy::exclude(ireq, &operator_routers);
+                creds.excluded = true;
+                creds.allowance_exhausted = true;
+            }
+            Err(e) => {
+                tracing::error!(
+                    ?e,
+                    "chat: platform allowance reserve failed; operator keys withheld"
+                );
+                crate::keys::TenantRouterPolicy::exclude(ireq, &operator_routers);
+                creds.excluded = true;
+            }
+        }
+    }
+    let result = crate::keys::execute_for_tenant(&state.gateway, ireq).await;
+    if let Some(hold) = hold {
+        let spent = result
+            .as_ref()
+            .map(|resp| operator_spend(resp, &operator_routers, hold.amount()))
+            .unwrap_or(0.0);
+        if let Err(e) = hold.settle(spent).await {
+            tracing::error!(?e, "chat: platform allowance settle failed");
+        }
+    }
+    result
+}
+
+/// The cost of `resp` when an operator key served it: its serving attempt ran on the operator's
+/// credential on one of `operator_routers`. 0 otherwise. When the cost of an operator-served
+/// call is unknown (an unpriced model, or an adapter that reported no usage) it is charged the
+/// `reserved` hold, never nothing.
+fn operator_spend(resp: &InferenceResponse, operator_routers: &[String], reserved: f64) -> f64 {
+    let served_on_operator_key = resp.attempts.last().is_some_and(|a| {
+        a.credential_source == Some(gateway::types::credential::CredentialSource::Operator)
+            && operator_routers.contains(&a.adapter)
+    });
+    if !served_on_operator_key {
+        return 0.0;
+    }
+    resp.actual_cost
+        .as_ref()
+        .map(|c| c.total_cost)
+        .unwrap_or(reserved)
+}
+
+/// What resolving a tenant's credentials found for one request — the context [`engine_error`]
+/// needs to answer an engine failure with the right remedy.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TenantCredentials {
+    /// Whether the operator-key policy excluded any router from the request.
+    pub excluded: bool,
+    /// Whether routers were excluded because the tenant's platform allowance could not cover
+    /// the call on an operator key ([`execute_tenant_call`]).
+    pub allowance_exhausted: bool,
+    /// Whether the tenant's own credentials could be read.
+    pub lookup: CredentialLookup,
+}
+
+/// The outcome of reading a tenant's own credentials from the vault.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CredentialLookup {
+    /// Read (possibly none stored).
+    #[default]
+    Resolved,
+    /// The vault failed to read or decrypt them.
+    StoreError,
+    /// Tenant credentials are disabled on this instance (no KEK).
+    Disabled,
+}
+
+/// The vault half of [`inject_tenant_credentials`]: the tenant's api_key and OAuth credentials,
+/// keyed by router name. Reports whether they could be read.
+async fn overlay_tenant_credentials(
+    state: &SharedState,
+    tenant: Uuid,
+    ireq: &mut InferenceRequest,
+) -> CredentialLookup {
+    if !state.byok_enabled {
+        return CredentialLookup::Disabled;
+    }
+    let mut lookup = CredentialLookup::Resolved;
+    let mut none_stored = true;
     // api_key credentials (raw values → the engine's x-api-key path).
     match state.tenant_keys.get(tenant).await {
-        Ok(creds) if !creds.is_empty() => ireq.credentials = (*creds).clone(),
+        Ok(creds) if !creds.is_empty() => {
+            ireq.credentials = (*creds).clone();
+            none_stored = false;
+        }
         Ok(_) => {}
-        Err(e) => tracing::warn!("F3: tenant key resolve failed, using platform keys: {e}"),
+        Err(e) => {
+            tracing::warn!("F3: tenant key resolve failed, no tenant credentials: {e}");
+            lookup = CredentialLookup::StoreError;
+        }
     }
     // OAuth credentials — marked with the kernel `oauth:` prefix so the adapter presents them
     // as a bearer token. Overlaid on the same map keyed by router name; a router with both an
     // api_key and an oauth credential gets the oauth one (the adapter honours the marker).
     match state.tenant_keys.get_oauth(tenant).await {
         Ok(oauth) => {
+            none_stored &= oauth.is_empty();
             for (router, token) in oauth.iter() {
                 ireq.credentials.insert(
                     router.clone(),
@@ -388,8 +538,18 @@ pub(crate) async fn inject_tenant_credentials(
                 );
             }
         }
-        Err(e) => tracing::warn!("F3: tenant oauth resolve failed, using platform keys: {e}"),
+        Err(e) => {
+            tracing::warn!("F3: tenant oauth resolve failed, no oauth credentials: {e}");
+            lookup = CredentialLookup::StoreError;
+        }
     }
+    // The cache is per instance and is invalidated only where a credential is written. Don't
+    // keep "none stored": the tenant's first provider, connected through another instance, is
+    // then used here on the next call.
+    if none_stored && lookup == CredentialLookup::Resolved {
+        state.tenant_keys.invalidate(tenant).await;
+    }
+    lookup
 }
 
 /// Snapshot the engine's routing decision as an `ExecutionTrace` for the ledger, linked to
@@ -501,6 +661,72 @@ pub(crate) fn unpriced_refusal(
         })
 }
 
+/// The client-facing answer for an engine failure. A tenant with no credential for any router
+/// that could serve the request gets a typed 403 `provider_not_connected` naming the remedy
+/// (DECISIONS §12 (c)) — unless its own credentials could not be read, which is a typed 503
+/// `credential_service_unavailable` (connecting a provider would not help); anything else is a
+/// 502 that discloses no upstream/provider internals (the caller logs the error server-side).
+/// A tenant whose platform allowance could not cover the call on the operator's key gets a typed
+/// 403 `platform_allowance_exhausted` with the same remedy.
+pub(crate) fn engine_error(
+    e: &gateway::types::error::GatewayError,
+    creds: &TenantCredentials,
+) -> (StatusCode, String) {
+    let (status, error) = match refusal_code(e, creds) {
+        Some(code @ "credential_service_unavailable") => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": "Your workspace's provider credentials can't be used right now. \
+                          Retry shortly; if this persists, contact your administrator.",
+                "code": code,
+            }),
+        ),
+        Some(code @ "platform_allowance_exhausted") => (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "This workspace's platform allowance is used up. Connect a provider \
+                          (your own API key) in Connections, then retry.",
+                "code": code,
+            }),
+        ),
+        Some(code) => (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "No provider is connected for this workspace. Connect a provider \
+                          (your own API key) in Connections, then retry.",
+                "code": code,
+            }),
+        ),
+        None => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "upstream provider error".to_string(),
+            )
+        }
+    };
+    (status, error.to_string())
+}
+
+/// Why an engine failure is the tenant's to resolve rather than a provider outage, as the typed
+/// code [`engine_error`] answers with — `None` for anything else. Credentials that could not be
+/// read come first (connecting a provider would not help), then a spent platform allowance,
+/// then no provider connected.
+fn refusal_code(
+    e: &gateway::types::error::GatewayError,
+    creds: &TenantCredentials,
+) -> Option<&'static str> {
+    if !crate::keys::is_provider_not_connected(e, creds.excluded) {
+        return None;
+    }
+    Some(if creds.lookup != CredentialLookup::Resolved {
+        "credential_service_unavailable"
+    } else if creds.allowance_exhausted {
+        "platform_allowance_exhausted"
+    } else {
+        "provider_not_connected"
+    })
+}
+
 // ---------------------------------------------------------------------------
 // POST /v1/chat
 // ---------------------------------------------------------------------------
@@ -519,7 +745,7 @@ pub async fn post_chat(
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
-    inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
+    let creds = inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
     let max_tokens = req.max_tokens.unwrap_or(1024);
     let input_est = estimate_input_tokens(&req);
 
@@ -531,18 +757,33 @@ pub async fn post_chat(
     // its own independent cap-gated reserve → no shared-hold budget bypass.
     let (tenant, node, hold) = reserve_budget(&state, &claims, input_est, max_tokens).await?;
     // The engine admits only a candidate whose priced worst case fits the hold, and none
-    // without pricing (unknown, never free).
-    ireq.budget = Some(hold.amount());
+    // without pricing (unknown, never free) — unless an operator key could serve this
+    // call: then the platform-allowance hold bounds the spend instead, and an unpriced
+    // operator-served call is charged its hold. Never $0 either way.
+    if state.router_policy.operator_routers(&ireq).is_empty() {
+        ireq.budget = Some(hold.amount());
+    }
 
     // C3: the call runs with its hold — the actual spend is committed (the surplus released), or
     // the hold released if inference failed — and completes even if this request goes away.
     let start = Instant::now();
-    let gw = Arc::clone(&state.gateway);
+    let estimate = crate::budgets::estimate(input_est, max_tokens);
     let held = hold.amount();
+    let creds = Arc::new(tokio::sync::Mutex::new(creds));
     let exec = hold
-        .run(async move { gw.execute(&ireq).await }, move |r| {
-            metered_cost(r, held)
-        })
+        .run(
+            {
+                let state = state.clone();
+                let claims = claims.clone();
+                let creds = Arc::clone(&creds);
+                async move {
+                    let mut creds = creds.lock().await;
+                    execute_tenant_call(&state, &claims, tenant, &mut ireq, &mut creds, estimate)
+                        .await
+                }
+            },
+            move |r| metered_cost(r, held),
+        )
         .await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -554,10 +795,7 @@ pub async fn post_chat(
             }
             // Don't disclose upstream/provider internals to the client — log server-side.
             tracing::error!("chat: gateway execute error: {}", e);
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                "upstream provider error".to_string(),
-            ));
+            return Err(engine_error(&e, &*creds.lock().await));
         }
     };
 
@@ -756,7 +994,7 @@ pub async fn post_chat_stream(
     let mask = masking_enabled(&state, claims.tenant_id).await;
     let allow_fallback = auto_fallback_enabled(&state, claims.tenant_id).await;
     let (mut ireq, redactions) = build_inference_request(&req, mask, allow_fallback);
-    inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
+    let mut creds = inject_tenant_credentials(&state, claims.tenant_id, &mut ireq).await;
     let max_tokens = req.max_tokens.unwrap_or(1024);
     let input_est = estimate_input_tokens(&req);
 
@@ -773,15 +1011,18 @@ pub async fn post_chat_stream(
         Ok(v) => v,
         Err((code, msg)) => return error_response(code, &msg),
     };
-    // As in post_chat: only a priced candidate that fits the hold is admitted.
-    ireq.budget = Some(hold.amount());
+    // As in post_chat: budget-gate unless an operator key could serve (see there).
+    if state.router_policy.operator_routers(&ireq).is_empty() {
+        ireq.budget = Some(hold.amount());
+    }
 
     // Channel that carries SSE-formatted lines as raw bytes.
     let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::convert::Infallible>>(32);
 
     tokio::spawn(async move {
         let start = Instant::now();
-        match state.gateway.execute(&ireq).await {
+        let estimate = crate::budgets::estimate(input_est, max_tokens);
+        match execute_tenant_call(&state, &claims, tenant, &mut ireq, &mut creds, estimate).await {
             Ok(resp) => {
                 // C4 governance: redact the model's OUTPUT before it streams to the client
                 // (parity with post_chat), honoring the workspace masking posture.
@@ -911,7 +1152,14 @@ pub async fn post_chat_stream(
                 }
                 // Don't disclose upstream/provider internals to the client — log server-side.
                 tracing::error!("chat/stream: gateway execute error: {}", e);
-                let _ = tx.send(Ok(sse_error("upstream provider error"))).await;
+                // A typed refusal is already a JSON object; an outage message gets wrapped.
+                let (code, body) = engine_error(&e, &creds);
+                let event = if code != StatusCode::BAD_GATEWAY {
+                    format!("event: error\ndata: {body}\n\n").into_bytes()
+                } else {
+                    sse_error(&body)
+                };
+                let _ = tx.send(Ok(event)).await;
             }
         }
     });
@@ -1011,6 +1259,7 @@ async fn post_chat_with_tools(
         messages: std::sync::Mutex::new(base),
         total_cost: std::sync::Mutex::new(0.0),
         last_model: std::sync::Mutex::new(None),
+        refusal: std::sync::Mutex::new(None),
     };
     let transport = GatewayTransport {
         pool: state.pool.clone(),
@@ -1029,7 +1278,11 @@ async fn post_chat_with_tools(
         .await
         .map_err(|e| {
             tracing::error!("chat/tools: loop error: {e}");
-            (StatusCode::BAD_GATEWAY, "tool loop error".to_string())
+            turn.refusal
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or((StatusCode::BAD_GATEWAY, "tool loop error".to_string()))
         })?;
 
     let model = turn.last_model.lock().unwrap().clone();
@@ -1058,6 +1311,9 @@ struct GatewayModelTurn<'a> {
     messages: std::sync::Mutex<Vec<Message>>,
     total_cost: std::sync::Mutex<f64>,
     last_model: std::sync::Mutex<Option<String>>,
+    /// A typed refusal from a turn ("connect a provider"), surfaced as the loop's answer instead
+    /// of a generic tool-loop error.
+    refusal: std::sync::Mutex<Option<(StatusCode, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -1130,27 +1386,50 @@ impl ModelTurn for GatewayModelTurn<'_> {
             project_id: None,
             credential_policy: Default::default(),
         };
-        inject_tenant_credentials(self.state, Some(self.tenant), &mut ireq).await;
+        let creds = inject_tenant_credentials(self.state, Some(self.tenant), &mut ireq).await;
 
         // Per-turn budget reserve (D6: one metered call per turn).
         let (_t, node, hold) = reserve_budget(self.state, self.claims, input_est, self.max_tokens)
             .await
             .map_err(|(code, msg)| tools::ToolError::Transport(format!("budget {code}: {msg}")))?;
-        ireq.budget = Some(hold.amount());
+        // Budget-gate unless an operator key could serve (allowance hold bounds instead).
+        if self.state.router_policy.operator_routers(&ireq).is_empty() {
+            ireq.budget = Some(hold.amount());
+        }
 
         // The turn runs with its hold: committed or released even if the request goes away.
         let start = Instant::now();
-        let gw = Arc::clone(&self.state.gateway);
+        let estimate = crate::budgets::estimate(input_est, self.max_tokens);
         let held = hold.amount();
+        let creds = Arc::new(tokio::sync::Mutex::new(creds));
         let exec = hold
-            .run(async move { gw.execute(&ireq).await }, move |r| {
-                metered_cost(r, held)
-            })
+            .run(
+                {
+                    let state = self.state.clone();
+                    let claims = self.claims.clone();
+                    let creds = Arc::clone(&creds);
+                    let tenant = self.tenant;
+                    async move {
+                        let mut creds = creds.lock().await;
+                        execute_tenant_call(
+                            &state, &claims, tenant, &mut ireq, &mut creds, estimate,
+                        )
+                        .await
+                    }
+                },
+                move |r| metered_cost(r, held),
+            )
             .await;
         let duration_ms = start.elapsed().as_millis() as u64;
         let resp = match exec {
             Ok(r) => r,
-            Err(e) => return Err(tools::ToolError::Transport(format!("engine: {e}"))),
+            Err(e) => {
+                let answer = engine_error(&e, &*creds.lock().await);
+                if answer.0 != StatusCode::BAD_GATEWAY {
+                    *self.refusal.lock().unwrap() = Some(answer);
+                }
+                return Err(tools::ToolError::Transport(format!("engine: {e}")));
+            }
         };
 
         let cost = metered_cost(&resp, held);
@@ -1265,6 +1544,61 @@ mod tests {
             space_id: None,
             tools: None,
         }
+    }
+
+    /// Only spend an operator key served is charged to the platform allowance: the serving
+    /// attempt ran on the operator's credential, on a router that could reach it. A call served
+    /// on the tenant's own key, or on a keyless router, charges nothing.
+    #[test]
+    fn only_spend_served_on_an_operator_key_counts_against_the_allowance() {
+        use gateway::types::cost::Cost;
+        use gateway::types::credential::CredentialSource;
+        use gateway::types::trace::{Attempt, AttemptStatus};
+        fn served_by(router: &str, source: CredentialSource) -> InferenceResponse {
+            InferenceResponse {
+                decisions: None,
+                routing: None,
+                success: true,
+                content: Some("ok".into()),
+                embeddings: None,
+                transcription: None,
+                audio: None,
+                images: None,
+                videos: None,
+                model: Some("m".into()),
+                usage: None,
+                tool_calls: Vec::new(),
+                estimated_cost: None,
+                actual_cost: Some(Cost {
+                    total_cost: 0.25,
+                    ..Cost::zero()
+                }),
+                attribution: None,
+                finish_reason: None,
+                reranked: None,
+                attempts: vec![Attempt {
+                    sequence: 1,
+                    adapter: router.into(),
+                    model: "m".into(),
+                    api_model_id: "m".into(),
+                    status: AttemptStatus::Success,
+                    duration_ms: 1,
+                    tokens: None,
+                    cost: None,
+                    error: None,
+                    fallback_triggered: false,
+                    location: None,
+                    credential_source: Some(source),
+                }],
+            }
+        }
+        let operator_routers = vec!["cloud".to_string()];
+        let on_operator = served_by("cloud", CredentialSource::Operator);
+        assert_eq!(operator_spend(&on_operator, &operator_routers, 1.0), 0.25);
+        let on_own_key = served_by("cloud", CredentialSource::Caller);
+        assert_eq!(operator_spend(&on_own_key, &operator_routers, 1.0), 0.0);
+        let keyless = served_by("local", CredentialSource::Operator);
+        assert_eq!(operator_spend(&keyless, &operator_routers, 1.0), 0.0);
     }
 
     // A 2-attempt response (primary failed → local fallback answered) becomes a trace whose
@@ -1396,11 +1730,46 @@ mod tests {
     /// and any fail-closed DB step (model enablement, the budget reserve) answers 500. A 400 from
     /// a handler on this state therefore proves the addressing check ran before all of them.
     fn unreachable_db_state() -> SharedState {
+        unreachable_db_state_with(crate::keys::TenantRouterPolicy::default())
+    }
+
+    /// [`unreachable_db_state`] with the given operator-key policy.
+    fn unreachable_db_state_with(router_policy: crate::keys::TenantRouterPolicy) -> SharedState {
+        unreachable_db_state_from(
+            router_policy,
+            crate::state::TenantKeyCache::new(None),
+            false,
+        )
+    }
+
+    /// [`unreachable_db_state`] with the given operator-key policy and, enabled, this tenant
+    /// credential cache.
+    fn unreachable_db_state_with_keys(
+        router_policy: crate::keys::TenantRouterPolicy,
+        tenant_keys: crate::state::TenantKeyCache,
+    ) -> SharedState {
+        unreachable_db_state_from(router_policy, tenant_keys, true)
+    }
+
+    fn unreachable_db_state_from(
+        router_policy: crate::keys::TenantRouterPolicy,
+        tenant_keys: crate::state::TenantKeyCache,
+        byok_enabled: bool,
+    ) -> SharedState {
+        use gateway::adapters::AdapterRegistry;
+        use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
+        use std::sync::Arc;
+
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_secs(2))
             .connect_lazy("postgresql://postgres:postgres@127.0.0.1:1/postgres")
             .expect("a lazy pool never connects up front");
-        state_on(pool, Default::default())
+        let gateway = Arc::new(gateway::Gateway::new(
+            Default::default(),
+            AdapterRegistry::new(),
+            CircuitBreakerManager::new(CircuitBreakerConfig::default()),
+        ));
+        crate::state::test_state(pool, gateway, router_policy, tenant_keys, byok_enabled)
     }
 
     /// A state over `pool` whose engine runs `config` with no adapters registered.
@@ -1414,34 +1783,13 @@ mod tests {
             AdapterRegistry::new(),
             CircuitBreakerManager::new(CircuitBreakerConfig::default()),
         ));
-        let embedder: Arc<dyn crate::rag::embed::Embedder> = Arc::new(
-            crate::rag::embed::EngineEmbedder::new(gateway.clone(), "embedding".into()),
-        );
-        let object_store: Arc<dyn crate::rag::storage::ObjectStore> = Arc::new(
-            crate::rag::storage::SupabaseStorage::new("http://127.0.0.1:1", "", "documents"),
-        );
-        let ingestor = Arc::new(crate::rag::ingest::Ingestor {
-            pool: pool.clone(),
-            store: crate::rag::store::DocStore::new(pool.clone()),
-            storage: object_store.clone(),
-            parser: Arc::new(crate::rag::parse::DefaultParser),
-            chunker: Arc::new(crate::rag::chunk::StructuralChunker),
-            embedder: embedder.clone(),
-            redactor: crate::redact::Redactor,
-            embed_model: "mxbai-embed-large".into(),
-        });
-        let retriever: Arc<dyn crate::rag::retrieve::RetrievalEngine> = Arc::new(
-            crate::rag::retrieve::HybridRetriever::new(pool.clone(), embedder),
-        );
-        Arc::new(crate::state::AppState {
+        crate::state::test_state(
             pool,
             gateway,
-            jwks: tokio::sync::RwLock::new(jsonwebtoken::jwk::JwkSet { keys: Vec::new() }),
-            tenant_keys: crate::state::TenantKeyCache::new(None),
-            object_store,
-            ingestor,
-            retriever,
-        })
+            Default::default(),
+            crate::state::TenantKeyCache::new(None),
+            false,
+        )
     }
 
     fn tenant_claims() -> Claims {
@@ -1708,6 +2056,210 @@ mod tests {
         }
     }
 
+    /// A policy over one key-requiring router (`anthropic`) and one keyless one (`ollama`),
+    /// with no operator-key allowance.
+    fn anthropic_requires_a_credential() -> crate::keys::TenantRouterPolicy {
+        let mut config = gateway::types::config::GatewayConfig::default();
+        for (name, env) in [("anthropic", Some("ANTHROPIC_API_KEY")), ("ollama", None)] {
+            config.routers.insert(
+                name.into(),
+                gateway::types::config::RouterConfig {
+                    adapter: None,
+                    url: "http://localhost".into(),
+                    api_key_env: env.map(str::to_string),
+                    api_key: None,
+                    bearer_token: None,
+                    enabled: true,
+                    timeout_ms: None,
+                    headers: Default::default(),
+                },
+            );
+        }
+        crate::keys::apply_operator_allowance(&mut config, &crate::keys::OperatorKeyAllowance::None)
+    }
+
+    // Every tenant call path resolves credentials through `inject_tenant_credentials`; a tenant
+    // with no credential of its own leaves it routed away from every key-requiring router.
+    #[tokio::test]
+    async fn a_tenant_without_credentials_is_routed_only_to_routers_it_can_use() {
+        let state = unreachable_db_state_with(anthropic_requires_a_credential());
+        let (mut ireq, _) = build_inference_request(&req_with("hi"), true, true);
+
+        let creds = inject_tenant_credentials(&state, Some(Uuid::new_v4()), &mut ireq).await;
+        assert!(creds.excluded);
+
+        let ignored = ireq
+            .routing
+            .and_then(|r| r.ignore)
+            .map(|set| set.routers)
+            .unwrap_or_default();
+        assert_eq!(ignored, vec!["anthropic".to_string()]);
+    }
+
+    // A credential shortfall is the caller's to fix: a typed 4xx that names the remedy, not a
+    // 502 that reads as a provider outage.
+    #[test]
+    fn a_credential_shortfall_is_a_typed_connect_a_provider_refusal() {
+        let shortfall = gateway::types::error::GatewayError::AllGated {
+            resume_after: None,
+            skipped: vec![],
+            human_action: Some(gateway::types::error::HumanAction::ProvideCredential),
+            attempts_detail: vec![],
+            attribution: None,
+        };
+        let excluded = TenantCredentials {
+            excluded: true,
+            ..Default::default()
+        };
+        let (code, body) = engine_error(&shortfall, &excluded);
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+        assert_eq!(body["code"], "provider_not_connected");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Connections"),
+            "{body}"
+        );
+
+        let outage = gateway::types::error::GatewayError::Timeout {
+            adapter: "anthropic".into(),
+            model: "claude-sonnet-4-5".into(),
+            duration_ms: 1,
+        };
+        assert_eq!(engine_error(&outage, &excluded).0, StatusCode::BAD_GATEWAY);
+    }
+
+    /// A tenant credential cache whose vault store reaches no database: every lookup fails.
+    fn unreachable_credential_store() -> crate::state::TenantKeyCache {
+        use base64::Engine;
+        let kek = vault::EnvKekProvider::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+            vault::Profile::Dev,
+        )
+        .expect("a 32-byte KEK");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(1))
+            .connect_lazy("postgresql://postgres:postgres@127.0.0.1:1/postgres")
+            .expect("a lazy pool never connects up front");
+        crate::state::TenantKeyCache::new(Some(vault::Vault::new(
+            crate::state::GatewayKek::Env(kek),
+            vault::PostgresVaultStore::new(pool),
+        )))
+    }
+
+    /// The engine's answer when the policy excluded every candidate.
+    fn excluded_shortfall() -> gateway::types::error::GatewayError {
+        gateway::types::error::GatewayError::NoCandidates {
+            capability: gateway::types::capability::Capability::TextChat,
+            skipped: vec![format!(
+                "anthropic:claude-sonnet-4-5 — {}",
+                gateway::SkipReason::ExcludedByPolicy
+            )],
+        }
+    }
+
+    fn assert_credential_service_unavailable((code, body): (StatusCode, String)) {
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+        assert_eq!(body["code"], "credential_service_unavailable");
+    }
+
+    // A tenant whose credentials could not be read may well have connected a provider: the
+    // answer is a service error, not a "connect a provider" remedy it has already applied.
+    #[tokio::test]
+    async fn an_unreadable_credential_store_answers_credential_service_unavailable() {
+        let state = unreachable_db_state_with_keys(
+            anthropic_requires_a_credential(),
+            unreachable_credential_store(),
+        );
+        let (mut ireq, _) = build_inference_request(&req_with("hi"), true, true);
+
+        let creds = inject_tenant_credentials(&state, Some(Uuid::new_v4()), &mut ireq).await;
+
+        assert_credential_service_unavailable(engine_error(&excluded_shortfall(), &creds));
+    }
+
+    // With tenant credentials unavailable on this instance (no KEK), no tenant's connected
+    // provider can be used — the same service error, not "connect a provider".
+    #[tokio::test]
+    async fn with_tenant_credentials_disabled_a_shortfall_answers_credential_service_unavailable() {
+        let state = unreachable_db_state_with(anthropic_requires_a_credential());
+        let (mut ireq, _) = build_inference_request(&req_with("hi"), true, true);
+
+        let creds = inject_tenant_credentials(&state, Some(Uuid::new_v4()), &mut ireq).await;
+
+        assert_credential_service_unavailable(engine_error(&excluded_shortfall(), &creds));
+    }
+
+    // A provider connected on another gateway instance is used by the next call on this one:
+    // a tenant with no credentials yet is not remembered as having none.
+    #[tokio::test]
+    #[ignore = "requires a database (DATABASE_URL)"]
+    async fn a_provider_connected_on_another_instance_serves_the_next_call_here() {
+        use base64::Engine;
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect the database");
+        let kek_b64 = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        let cache = || {
+            let kek = vault::EnvKekProvider::from_base64(&kek_b64, vault::Profile::Dev)
+                .expect("a 32-byte KEK");
+            crate::state::TenantKeyCache::new(Some(vault::Vault::new(
+                crate::state::GatewayKek::Env(kek),
+                vault::PostgresVaultStore::new(pool.clone()),
+            )))
+        };
+        let tenant = Uuid::new_v4();
+        sqlx::query(
+            "insert into core.tenants (id, name, slug, modified_by) \
+             values ($1, 'gw-cross-instance', $2, 'test')",
+        )
+        .bind(tenant)
+        .bind(format!("gw-cross-instance-{tenant}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let router: Uuid =
+            sqlx::query_scalar("select id from catalog.routers where name = 'anthropic'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let key = format!("sk-{}", "cross-instance-5a4b3c2d1e");
+
+        let here = unreachable_db_state_with_keys(anthropic_requires_a_credential(), cache());
+        let elsewhere = cache();
+
+        let (mut first, _) = build_inference_request(&req_with("hi"), true, true);
+        inject_tenant_credentials(&here, Some(tenant), &mut first).await;
+        assert!(!first.credentials.contains_key("anthropic"));
+
+        elsewhere
+            .store(tenant, router, Some("byok"), &key, "tester")
+            .await
+            .unwrap();
+
+        let (mut next, _) = build_inference_request(&req_with("hi"), true, true);
+        let creds = inject_tenant_credentials(&here, Some(tenant), &mut next).await;
+        let served_on = next.credentials.get("anthropic").cloned();
+
+        for stmt in [
+            "delete from keyvault.router_credentials where tenant_id = $1",
+            "delete from keyvault.tenant_key_archive where tenant_id = $1",
+            "delete from keyvault.tenant_keys where tenant_id = $1",
+            "delete from core.tenants where id = $1",
+        ] {
+            sqlx::query(stmt).bind(tenant).execute(&pool).await.unwrap();
+        }
+        assert_eq!(served_on, Some(key));
+        assert!(!creds.excluded);
+    }
+
     // The masking toggle must actually gate C4 redaction: on → secrets stripped from
     // input (redaction count > 0); off → content egresses verbatim (count == 0).
     #[test]
@@ -1717,5 +2269,440 @@ mod tests {
         assert!(on > 0, "masking on must redact the AWS key");
         let (_, off) = build_inference_request(&req_with(secret), false, true);
         assert_eq!(off, 0, "masking off must not redact");
+    }
+
+    /// Onboard a fresh owner through `/rpc/orgs/create` on `state`; returns (tenant, owner).
+    async fn onboarded_org(state: &SharedState) -> (Uuid, Uuid) {
+        let actor = Uuid::new_v4();
+        sqlx::query("insert into core.profiles (id) values ($1)")
+            .bind(actor)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let claims = Claims {
+            sub: actor.to_string(),
+            tenant_id: None,
+            role_ids: Vec::new(),
+            claims_version: 0,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        };
+        let res = crate::routes::rpc::orgs_create(
+            Extension(claims),
+            State(state.clone()),
+            Json(crate::routes::rpc::CreateOrg {
+                name: format!("Allowance Org {actor}"),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let tenant =
+            sqlx::query_scalar("select tenant_id from core.memberships where profile_id=$1")
+                .bind(actor)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        (tenant, actor)
+    }
+
+    /// Remove an org from [`onboarded_org`]; its audit rows are append-only, so they are removed
+    /// with triggers off (superuser test role).
+    async fn drop_org(pool: &sqlx::PgPool, tenant: Uuid, actor: Uuid) {
+        let mut tx = pool.begin().await.unwrap();
+        // Only the append-only audit rows need triggers off; everything else is deleted with
+        // them on, so the foreign-key cascades still run.
+        for sql in [
+            "set local session_replication_role = replica",
+            "delete from audit.audit_events where tenant_id = $1",
+            "set local session_replication_role = origin",
+        ] {
+            let q = sqlx::query(sql);
+            let q = if sql.contains("$1") {
+                q.bind(tenant)
+            } else {
+                q
+            };
+            q.execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query("delete from core.profiles where id = $1")
+            .bind(actor)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("delete from core.tenants where id = $1")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    fn owner_claims(tenant: Uuid, actor: Uuid) -> Claims {
+        Claims {
+            sub: actor.to_string(),
+            tenant_id: Some(tenant),
+            role_ids: Vec::new(),
+            claims_version: 1,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        }
+    }
+
+    /// The operator's provider keys serve a tenant only within its platform allowance. A new org
+    /// (allowance $0, no credential of its own) on a router the operator allows is refused with
+    /// the remedy, and the provider is never called; with an allowance it is served.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn operator_keys_serve_a_tenant_only_within_its_platform_allowance() {
+        use crate::keys::tests::{calls, engine, CLOUD};
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect DATABASE_URL");
+        let (gw, policy, seen) = engine(&[CLOUD], &crate::keys::OperatorKeyAllowance::All).await;
+        let state = crate::state::test_state(
+            pool.clone(),
+            std::sync::Arc::new(gw),
+            policy,
+            crate::state::TenantKeyCache::new(None),
+            true, // tenant credentials enabled; this tenant has none
+        );
+        let (tenant, actor) = onboarded_org(&state).await;
+        // Budget is not what this is about: give the org's own root budget room.
+        sqlx::query("update governance.nodes set cap_amount = 10 where tenant_id = $1")
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let chain_req = || {
+            let mut req = req_with("hi");
+            req.chain = Some("chat".into());
+            req
+        };
+
+        let refused = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state.clone()),
+            Json(chain_req()),
+        )
+        .await;
+        let calls_at_zero = calls(&seen, CLOUD);
+
+        sqlx::query("update governance.platform_allowances set amount = 1 where tenant_id = $1")
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let served = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state.clone()),
+            Json(chain_req()),
+        )
+        .await;
+        let reserved: f64 = sqlx::query_scalar(
+            "select reserved_amount::float8 from governance.platform_allowances where tenant_id=$1",
+        )
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        drop_org(&pool, tenant, actor).await;
+
+        let (code, body) = refused.expect_err("a $0 allowance must not be served on operator keys");
+        assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("platform_allowance_exhausted"), "{body}");
+        assert_eq!(calls_at_zero, 0, "the provider must not be called");
+
+        let served = served.expect("within the allowance the operator key serves the call");
+        assert_eq!(served.0.content, "ok");
+        assert_eq!(calls(&seen, CLOUD), 1);
+        assert_eq!(reserved, 0.0, "the call's hold must be settled");
+    }
+
+    /// A call refused for want of a provider is recorded in the tenant's audit log with the
+    /// reason: `platform_allowance_exhausted` where the operator's key is allowed but the
+    /// allowance is spent, `provider_not_connected` where operator keys serve no tenant.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn a_call_refused_for_want_of_a_provider_is_audited_with_its_reason() {
+        use crate::keys::tests::{engine, CLOUD};
+        use crate::keys::OperatorKeyAllowance;
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        let pool = sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect DATABASE_URL");
+
+        for (allowance, code) in [
+            (OperatorKeyAllowance::All, "platform_allowance_exhausted"),
+            (OperatorKeyAllowance::None, "provider_not_connected"),
+        ] {
+            let (gw, policy, _seen) = engine(&[CLOUD], &allowance).await;
+            let state = crate::state::test_state(
+                pool.clone(),
+                std::sync::Arc::new(gw),
+                policy,
+                crate::state::TenantKeyCache::new(None),
+                true, // tenant credentials enabled; this tenant has none
+            );
+            let (tenant, actor) = onboarded_org(&state).await;
+            sqlx::query("update governance.nodes set cap_amount = 10 where tenant_id = $1")
+                .bind(tenant)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut req = req_with("hi");
+            req.chain = Some("chat".into());
+            let refused = post_chat(
+                Extension(owner_claims(tenant, actor)),
+                State(state.clone()),
+                Json(req),
+            )
+            .await;
+            let audited: Vec<(Option<Uuid>, Option<String>)> = sqlx::query_as(
+                "select actor_id, data->>'code' from audit.audit_events \
+                  where tenant_id = $1 and action = 'inference.refused'",
+            )
+            .bind(tenant)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            drop_org(&pool, tenant, actor).await;
+
+            let (status, body) = refused.expect_err("the call must be refused");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains(code), "{body}");
+            assert_eq!(
+                audited,
+                vec![(Some(actor), Some(code.to_string()))],
+                "{allowance}: the refusal must be audited with its reason"
+            );
+        }
+    }
+
+    /// A connection to the test database (DATABASE_URL).
+    async fn test_pool() -> sqlx::PgPool {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgresql://postgres:postgres@127.0.0.1:55322/postgres".into());
+        sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect DATABASE_URL")
+    }
+
+    /// A newly onboarded org on `gw`, with room in its own root budget and `allowance` USD of
+    /// platform allowance.
+    async fn org_with_allowance(
+        pool: &sqlx::PgPool,
+        gw: gateway::Gateway,
+        policy: crate::keys::TenantRouterPolicy,
+        allowance: f64,
+    ) -> (SharedState, Uuid, Uuid) {
+        let state = crate::state::test_state(
+            pool.clone(),
+            std::sync::Arc::new(gw),
+            policy,
+            crate::state::TenantKeyCache::new(None),
+            true, // tenant credentials enabled; this tenant has none
+        );
+        let (tenant, actor) = onboarded_org(&state).await;
+        sqlx::query("update governance.nodes set cap_amount = 10 where tenant_id = $1")
+            .bind(tenant)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("update governance.platform_allowances set amount = $2 where tenant_id = $1")
+            .bind(tenant)
+            .bind(allowance)
+            .execute(pool)
+            .await
+            .unwrap();
+        (state, tenant, actor)
+    }
+
+    /// `(spent_amount, reserved_amount)` of the tenant's platform allowance.
+    async fn allowance_use(pool: &sqlx::PgPool, tenant: Uuid) -> (f64, f64) {
+        sqlx::query_as(
+            "select spent_amount::float8, reserved_amount::float8 \
+               from governance.platform_allowances where tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn chat_chain_req() -> ChatRequest {
+        let mut req = req_with("hi");
+        req.chain = Some("chat".into());
+        req
+    }
+
+    /// The quality judge is held to the platform allowance like any other tenant call: on a
+    /// $0 allowance, a judge chain served on the operator's key never reaches the provider;
+    /// within an allowance it is served.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn the_judge_is_served_on_operator_keys_only_within_the_platform_allowance() {
+        use crate::keys::tests::{calls, engine, CLOUD};
+        let pool = test_pool().await;
+        let judge = |state: SharedState, tenant, actor| async move {
+            crate::routes::judge::post_judge(
+                Extension(owner_claims(tenant, actor)),
+                State(state),
+                Json(crate::routes::judge::JudgeRequest {
+                    question: "q".into(),
+                    answers: vec![crate::routes::judge::JudgeAnswer {
+                        id: "a".into(),
+                        content: "an answer".into(),
+                    }],
+                }),
+            )
+            .await
+        };
+
+        let (gw, policy, seen) = engine(&[CLOUD], &crate::keys::OperatorKeyAllowance::All).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 0.0).await;
+        let at_zero = judge(state, tenant, actor).await;
+        let calls_at_zero = calls(&seen, CLOUD);
+        drop_org(&pool, tenant, actor).await;
+
+        let (gw, policy, seen) = engine(&[CLOUD], &crate::keys::OperatorKeyAllowance::All).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 1.0).await;
+        let within = judge(state, tenant, actor).await;
+        let calls_within = calls(&seen, CLOUD);
+        let (spent, reserved) = allowance_use(&pool, tenant).await;
+        drop_org(&pool, tenant, actor).await;
+
+        assert!(
+            at_zero.is_ok(),
+            "an unjudged answer scores null, not an error"
+        );
+        assert_eq!(
+            calls_at_zero, 0,
+            "a $0 allowance must not reach the provider"
+        );
+        assert!(within.is_ok());
+        assert!(calls_within > 0, "within the allowance the judge is served");
+        assert!(spent > 0.0, "the judge's operator-key spend is charged");
+        assert_eq!(reserved, 0.0, "the judge's holds are settled");
+    }
+
+    /// Spend served on the operator's key is charged to the platform allowance at its priced
+    /// cost.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn a_priced_call_on_an_operator_key_charges_its_cost_to_the_allowance() {
+        use crate::keys::tests::{engine_with_options, EngineOptions, CLOUD};
+        let pool = test_pool().await;
+        let options = EngineOptions {
+            per_request_usd: Some(0.002),
+            ..Default::default()
+        };
+        let (gw, policy, _seen) =
+            engine_with_options(&[CLOUD], &crate::keys::OperatorKeyAllowance::All, options).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 1.0).await;
+        let served = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state),
+            Json(chat_chain_req()),
+        )
+        .await;
+        let (spent, reserved) = allowance_use(&pool, tenant).await;
+        drop_org(&pool, tenant, actor).await;
+
+        assert!(
+            served.is_ok(),
+            "within the allowance the operator key serves the call"
+        );
+        assert!((spent - 0.002).abs() < 1e-9, "spent {spent}");
+        assert_eq!(reserved, 0.0);
+    }
+
+    /// A call served on the operator's key whose cost is unknown (an unpriced model, or no
+    /// usage reported) is charged the hold it reserved, never nothing.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn an_operator_served_call_of_unknown_cost_is_charged_its_hold() {
+        use crate::keys::tests::{engine, CLOUD};
+        let pool = test_pool().await;
+        let (gw, policy, _seen) = engine(&[CLOUD], &crate::keys::OperatorKeyAllowance::All).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 1.0).await;
+        let served = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state),
+            Json(chat_chain_req()),
+        )
+        .await;
+        let (spent, reserved) = allowance_use(&pool, tenant).await;
+        drop_org(&pool, tenant, actor).await;
+
+        assert!(
+            served.is_ok(),
+            "within the allowance the operator key serves the call"
+        );
+        assert!(
+            spent > 0.0,
+            "an unpriced operator-served call must not be free"
+        );
+        assert_eq!(reserved, 0.0);
+    }
+
+    /// A call abandoned after its allowance hold was taken (the client went away) still
+    /// settles the hold: nothing stays reserved, and the possibly-served call is charged.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn an_abandoned_call_settles_its_allowance_hold() {
+        use crate::keys::tests::{calls, engine_with_options, EngineOptions, CLOUD};
+        let pool = test_pool().await;
+        let options = EngineOptions {
+            delay: Some(std::time::Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let (gw, policy, seen) =
+            engine_with_options(&[CLOUD], &crate::keys::OperatorKeyAllowance::All, options).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 1.0).await;
+
+        let abandoned = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            post_chat(
+                Extension(owner_claims(tenant, actor)),
+                State(state),
+                Json(chat_chain_req()),
+            ),
+        )
+        .await;
+        let reached_provider = calls(&seen, CLOUD);
+        let mut used = allowance_use(&pool, tenant).await;
+        // The call runs on its hold's own task and settles when the provider answers
+        // (5s delay above), so poll past it, not past the abandonment.
+        for _ in 0..50 {
+            if used.1 == 0.0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            used = allowance_use(&pool, tenant).await;
+        }
+        drop_org(&pool, tenant, actor).await;
+
+        assert!(
+            abandoned.is_err(),
+            "the call must have been abandoned mid-flight"
+        );
+        assert_eq!(
+            reached_provider, 1,
+            "the hold was taken and the provider reached"
+        );
+        let (spent, reserved) = used;
+        assert_eq!(
+            reserved, 0.0,
+            "an abandoned call must not leave its hold reserved"
+        );
+        assert!(
+            spent > 0.0,
+            "an abandoned call is charged what it may have spent"
+        );
     }
 }

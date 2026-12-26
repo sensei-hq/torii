@@ -78,10 +78,17 @@ pub struct JudgeRun {
 }
 
 /// Run the judge chain for one question/answer pair (single retry on an empty/unparseable
-/// score — small local models occasionally return an empty completion). Pure scoring: NO
-/// budget, NO persistence — the caller owns those. Returns `None` only if the answer was
+/// score — small local models occasionally return an empty completion). The judge is a call
+/// made for `tenant`: it is served on the tenant's own credentials and holds the operator's
+/// keys to the tenant's platform allowance (`crate::routes::chat::execute_within_allowance`).
+/// NO budget, NO persistence — the caller owns those. Returns `None` only if the answer was
 /// empty or the judge produced no response at all.
-pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) -> Option<JudgeRun> {
+pub async fn execute_judge(
+    state: &SharedState,
+    tenant: Uuid,
+    question: &str,
+    answer: &str,
+) -> Option<JudgeRun> {
     if answer.trim().is_empty() {
         return None;
     }
@@ -93,7 +100,7 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
     // The worst case of one judge call (~4 chars/token, as the chat reserve estimates it): what
     // a call whose cost is unknown is charged.
     let worst_case = crate::budgets::estimate((prompt.chars().count() / 4) as u32, 512);
-    let ireq = InferenceRequest {
+    let mut ireq = InferenceRequest {
         capability: Capability::TextChat,
         model: None,
         router: None,
@@ -113,15 +120,15 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
             cacheable: false,
             thinking: None,
         },
-        // Only a priced candidate whose worst case fits is admitted: never an unpriced one.
-        budget: Some(worst_case),
+        // Budget-gated below unless an operator key could serve (allowance-bounded).
+        budget: None,
         auth: None,
         panel: None,
         consensus: None,
         // Internal quality scorer on the fixed local `judge` chain — keep it
         // resilient regardless of the workspace's user-facing fallback policy.
         allow_fallback: true,
-        // Local $0 judge uses no BYOK provider credentials.
+        // Filled with the tenant's own provider credentials below.
         credentials: Default::default(),
         // SP-ROUTE-1: no per-request routing preferences — the `judge` chain's own
         // order is the policy. None ⇒ the engine's default strategy.
@@ -134,6 +141,13 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
         project_id: None,
         credential_policy: Default::default(),
     };
+    if state.router_policy.operator_routers(&ireq).is_empty() {
+        ireq.budget = Some(worst_case);
+    }
+
+    let mut creds =
+        crate::routes::chat::inject_tenant_credentials(state, Some(tenant), &mut ireq).await;
+    let estimate = crate::budgets::estimate(200, 512);
 
     let start = std::time::Instant::now();
     let mut cost = 0.0;
@@ -141,7 +155,11 @@ pub async fn execute_judge(state: &SharedState, question: &str, answer: &str) ->
     let mut score = None;
     let mut last = None;
     for _ in 0..2 {
-        match state.gateway.execute(&ireq).await {
+        match crate::routes::chat::execute_within_allowance(
+            state, tenant, &mut ireq, &mut creds, estimate,
+        )
+        .await
+        {
             Ok(r) => {
                 cost += crate::routes::chat::metered_cost(&r, worst_case);
                 raw = r.content.clone().unwrap_or_default();
@@ -208,7 +226,7 @@ pub async fn judge_response(
     // Judge inference (shared with the synchronous /v1/judge endpoint), run with its hold:
     // committed, or released if the judge produced nothing.
     let (st, q, a) = (state.clone(), question.clone(), answer.clone());
-    let call = async move { execute_judge(&st, &q, &a).await.ok_or(()) };
+    let call = async move { execute_judge(&st, tenant, &q, &a).await.ok_or(()) };
     let Ok(run) = hold.run(call, |r| r.cost).await else {
         return;
     };

@@ -59,6 +59,7 @@ begin
     ('public', 'space_members'),
     ('governance', 'nodes'),  -- §D Phase 5: was public.budget_nodes
     ('governance', 'settings'),
+    ('governance', 'platform_allowances'),  -- §12 (c): operator-set via the gateway
     ('device', 'devices'),
     ('public', 'document_embeddings'),   -- gateway-produced (ingestion); never client-written
     ('public', 'document_versions'),     -- gateway-produced

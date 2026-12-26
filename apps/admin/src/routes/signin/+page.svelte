@@ -334,7 +334,7 @@
 						class="mt-4 flex items-center justify-center gap-1.5 text-center text-xs text-ink-faint"
 					>
 						<span class="i-solar-shield-check-bold-duotone h-3 w-3"></span>
-						Passwordless by default · new work-email users are set up automatically
+						Passwordless by default · your account is set up when you create an org or accept an invite
 					</p>
 				</div>
 			</main>

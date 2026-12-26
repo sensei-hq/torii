@@ -453,6 +453,25 @@ export interface Member {
 	roles: string[]
 }
 
+/** A pending member invite (#69) — never carries token material. */
+export interface MemberInvite {
+	invite_id: string
+	email: string
+	role_id: string
+	role_key: string | null
+	expires_at: string
+	created_at: string
+}
+
+/** Invite result: when the email could not be sent, `invite_url` carries the one-time link for the inviter to share. */
+export interface InviteResult {
+	invite_id: string
+	email: string
+	expires_at: string
+	email_sent: boolean
+	invite_url?: string
+}
+
 export interface Role {
 	id: string
 	key: string
@@ -782,6 +801,15 @@ export const api = {
 	// (403 if a requested capability exceeds your own).
 	createRole: (key: string, name: string, capabilities: string[]) =>
 		gwPost('/rpc/rbac/create-role', { key, name, capabilities }),
+	// Invite a member by email + role (#69). Server-guarded: member.manage +
+	// role-subset; the one-time token is hashed at rest and travels only in the
+	// emailed link (or `invite_url` when email is not configured).
+	inviteMember: (email: string, role_id: string) =>
+		gwPost<InviteResult>('/rpc/members/invite', { email, role_id }),
+	memberInvites: () =>
+		gwPost<{ invites: MemberInvite[] }>('/rpc/members/invites', {}),
+	revokeInvite: (invite_id: string) =>
+		gwPost('/rpc/members/revoke-invite', { invite_id }),
 	// Self-service org creation (tenant-less caller). Returns the new tenant id. Caller must
 	// refreshSession() afterwards so the JWT carries the new tenant_id/role_ids.
 	createOrg: (name: string) => gwPost<{ tenant_id: string }>('/rpc/orgs/create', { name }),

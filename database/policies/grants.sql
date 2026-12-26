@@ -62,6 +62,7 @@ begin
     ('governance', 'platform_allowances'),  -- §12 (c): operator-set via the gateway
     ('device', 'devices'),
     ('device', 'enroll_nonces'),  -- #70: enrollment challenges (gateway-written)
+    ('core',   'member_invites'),  -- #69: pending invites (gateway-written, trigger-redeemed)
     ('public', 'document_embeddings'),   -- gateway-produced (ingestion); never client-written
     ('public', 'document_versions'),     -- gateway-produced
     ('public', 'document_assets'),       -- gateway-produced

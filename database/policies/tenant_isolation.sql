@@ -62,7 +62,8 @@ declare r record;
 begin
   for r in select * from (values
     ('public', 'document_collections'),  -- §D Ledger Normalize LN-3a: sessions/session_logs retired
-    ('device', 'enroll_nonces')  -- #70: enrollment challenges, tenant-scoped like devices
+    ('device', 'enroll_nonces'),  -- #70: enrollment challenges, tenant-scoped like devices
+    ('core',   'member_invites')  -- #69: pending invites, tenant-scoped
   ) as x(sch, tbl)
   loop
     execute format('alter table %I.%I enable row level security', r.sch, r.tbl);

@@ -1585,6 +1585,264 @@ async fn insert_tenant_dedup_slug(
     Err(last_err.expect("retry loop always records the first attempt's error"))
 }
 
+#[derive(Deserialize)]
+pub struct InviteMember {
+    pub email: String,
+    pub role_id: Uuid,
+}
+
+#[derive(Deserialize)]
+pub struct RevokeInvite {
+    pub invite_id: Uuid,
+}
+
+/// SHA-256 hex of an invite token — only the hash is ever stored.
+fn invite_token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+/// Best-effort Supabase Auth invite email (`POST /auth/v1/invite`). Returns false
+/// when the service credentials are not configured (local dev without Supabase) or
+/// the call fails — the caller then surfaces the invite link to the inviter instead.
+/// Never logs the token.
+async fn try_send_supabase_invite(email: &str, redirect_to: Option<&str>) -> bool {
+    let (Ok(base), Ok(key)) = (
+        std::env::var("PUBLIC_SUPABASE_URL"),
+        std::env::var("SUPABASE_SERVICE_ROLE_KEY").or_else(|_| std::env::var("SERVICE_ROLE_KEY")),
+    ) else {
+        return false;
+    };
+    let mut payload = json!({ "email": email, "data": {} });
+    if let Some(url) = redirect_to {
+        payload["redirect_to"] = json!(url);
+    }
+    let sent = reqwest::Client::new()
+        .post(format!("{}/auth/v1/invite", base.trim_end_matches('/')))
+        .header("apikey", &key)
+        .header("Authorization", format!("Bearer {key}"))
+        .json(&payload)
+        .send()
+        .await;
+    match sent {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            tracing::warn!("supabase invite for {email}: HTTP {}", resp.status());
+            false
+        }
+        Err(e) => {
+            tracing::warn!("supabase invite for {email} failed: {e}");
+            false
+        }
+    }
+}
+
+/// `POST /rpc/members/invite` — capability `member.manage` (#69). Invite by email +
+/// role: role-tenant guard + anti-escalation subset guard (same as assign-role),
+/// one pending row per (tenant, email) with a rotated one-time token (hashed at
+/// rest), audited. Sends the Supabase invite email when configured; otherwise
+/// returns the invite link for the inviter to share. Redemption is by the
+/// `assign_tenant_by_domain` trigger on first sign-in.
+pub async fn members_invite(
+    Extension(claims): Extension<Claims>,
+    State(state): State<SharedState>,
+    Json(body): Json<InviteMember>,
+) -> Response {
+    let (tenant, actor) = match authorize(&state, &claims, "member.manage").await {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let email = body.email.trim().to_lowercase();
+    if !email.contains('@') || email.len() < 3 {
+        return (StatusCode::BAD_REQUEST, "a valid email is required").into_response();
+    }
+    // Role-tenant guard: shared default (tenant_id NULL) or this tenant's own role.
+    let role_in_tenant: bool = sqlx::query_scalar(
+        "select exists(select 1 from core.effective_roles where role_id = $1 and tenant_id = $2)",
+    )
+    .bind(body.role_id)
+    .bind(tenant)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(false);
+    if !role_in_tenant {
+        return (StatusCode::NOT_FOUND, "role not found in tenant").into_response();
+    }
+    // Anti-escalation subset guard: the invited role's capabilities must be a
+    // subset of the actor's own (an admin cannot invite a future owner).
+    let assigned_caps: Vec<String> = match sqlx::query_scalar(
+        "select capability from core.effective_role_permissions where role_id = $1 and tenant_id = $2",
+    )
+    .bind(body.role_id)
+    .bind(tenant)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("members_invite: resolve assigned caps: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+        }
+    };
+    let actor_caps = match CapabilitySet::resolve(&state.pool, &claims).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("members_invite: resolve actor caps: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    if !assigned_caps.iter().all(|c| actor_caps.has(c)) {
+        return (
+            StatusCode::FORBIDDEN,
+            "cannot invite with a role above your own",
+        )
+            .into_response();
+    }
+
+    let token = crate::devices::new_nonce_hex();
+    let inserted: Result<(Uuid, chrono::DateTime<chrono::Utc>), sqlx::Error> = sqlx::query_as(
+        "insert into core.member_invites \
+             (tenant_id, email, role_id, token_hash, expires_at, invited_by) \
+         values ($1, $2, $3, $4, now() + interval '7 days', $5) \
+         on conflict (tenant_id, lower(email)) where status = 'pending' \
+         do update set role_id = excluded.role_id, token_hash = excluded.token_hash, \
+             expires_at = excluded.expires_at, invited_by = excluded.invited_by, \
+             accepted_profile_id = null, accepted_at = null \
+         returning id, expires_at",
+    )
+    .bind(tenant)
+    .bind(&email)
+    .bind(body.role_id)
+    .bind(invite_token_hash(&token))
+    .bind(actor)
+    .fetch_one(&state.pool)
+    .await;
+    let (invite_id, expires_at) = match inserted {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("members_invite: insert: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response();
+        }
+    };
+    audit_data(
+        &state,
+        tenant,
+        Some(actor),
+        "member.invite",
+        "member_invite",
+        Some(invite_id),
+        json!({ "email": email, "role_id": body.role_id }),
+    )
+    .await;
+
+    let app_url = std::env::var("TORII_APP_URL")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let invite_url = app_url
+        .as_ref()
+        .map(|base| format!("{}/signin?invite={}", base.trim_end_matches('/'), token));
+    let email_sent = try_send_supabase_invite(&email, invite_url.as_deref()).await;
+    let mut out = json!({
+        "invite_id": invite_id,
+        "email": email,
+        "expires_at": expires_at.to_rfc3339(),
+        "email_sent": email_sent,
+    });
+    if !email_sent {
+        if let Some(url) = &invite_url {
+            out["invite_url"] = json!(url);
+        }
+    }
+    (StatusCode::OK, Json(out)).into_response()
+}
+
+/// `POST /rpc/members/invites` — capability `member.manage` (#69): the tenant's
+/// pending invites. Never exposes token material.
+pub async fn members_list_invites(
+    Extension(claims): Extension<Claims>,
+    State(state): State<SharedState>,
+) -> Response {
+    let (tenant, _actor) = match authorize(&state, &claims, "member.manage").await {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let rows = sqlx::query(
+        "select i.id, i.email, i.role_id, r.key as role_key, i.expires_at, i.created_at \
+           from core.member_invites i left join core.roles r on r.id = i.role_id \
+          where i.tenant_id = $1 and i.status = 'pending' \
+          order by i.created_at desc",
+    )
+    .bind(tenant)
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            use sqlx::Row as _;
+            let invites: Vec<_> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "invite_id": r.try_get::<Uuid, _>("id").ok(),
+                        "email": r.try_get::<String, _>("email").ok(),
+                        "role_id": r.try_get::<Uuid, _>("role_id").ok(),
+                        "role_key": r.try_get::<Option<String>, _>("role_key").ok().flatten(),
+                        "expires_at": r.try_get::<chrono::DateTime<chrono::Utc>, _>("expires_at").ok(),
+                        "created_at": r.try_get::<chrono::DateTime<chrono::Utc>, _>("created_at").ok(),
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(json!({ "invites": invites }))).into_response()
+        }
+        Err(e) => {
+            tracing::error!("members_list_invites: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response()
+        }
+    }
+}
+
+/// `POST /rpc/members/revoke-invite` — capability `member.manage` (#69): revoke a
+/// pending invite. A revoked (or expired) invite can never redeem — the redemption
+/// trigger only matches status='pending' and expires_at > now().
+pub async fn members_revoke_invite(
+    Extension(claims): Extension<Claims>,
+    State(state): State<SharedState>,
+    Json(body): Json<RevokeInvite>,
+) -> Response {
+    let (tenant, actor) = match authorize(&state, &claims, "member.manage").await {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let updated = sqlx::query(
+        "update core.member_invites set status = 'revoked' \
+          where id = $1 and tenant_id = $2 and status = 'pending'",
+    )
+    .bind(body.invite_id)
+    .bind(tenant)
+    .execute(&state.pool)
+    .await;
+    match updated {
+        Ok(r) if r.rows_affected() == 0 => {
+            (StatusCode::NOT_FOUND, "no pending invite with that id").into_response()
+        }
+        Ok(_) => {
+            audit(
+                &state,
+                tenant,
+                actor,
+                "member.invite.revoked",
+                "member_invite",
+                Some(body.invite_id),
+            )
+            .await;
+            (StatusCode::OK, Json(json!({ "revoked": body.invite_id }))).into_response()
+        }
+        Err(e) => {
+            tracing::error!("members_revoke_invite: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "write failed").into_response()
+        }
+    }
+}
+
 /// `POST /rpc/orgs/create` — self-service org creation for a TENANT-LESS caller (no capability
 /// gate). One transaction: create the tenant, make the caller its `owner`, seed the fail-closed
 /// budget org-root with the operator's finite default cap and the org's platform allowance
@@ -3981,5 +4239,280 @@ mod tests {
         );
 
         drop_org(&pool, tenant, actor).await;
+    }
+
+    /// DB-current claims for handler calls: fresh claims_version (org creation
+    /// bumps it) + role_ids from profile_roles (capability resolution keys off
+    /// the JWT role_ids, like a real token).
+    async fn fresh_claims(pool: &PgPool, sub: Uuid, tenant: Uuid) -> crate::auth::Claims {
+        let claims_version: i64 =
+            sqlx::query_scalar("select claims_version from core.profiles where id = $1")
+                .bind(sub)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let role_ids: Vec<Uuid> = sqlx::query_scalar(
+            "select role_id from core.profile_roles where tenant_id = $1 and profile_id = $2",
+        )
+        .bind(tenant)
+        .bind(sub)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        crate::auth::Claims {
+            sub: sub.to_string(),
+            tenant_id: Some(tenant),
+            role_ids,
+            claims_version,
+            role: Some("authenticated".into()),
+            exp: usize::MAX,
+            aud: None,
+        }
+    }
+
+    async fn role_id_by_key(pool: &PgPool, tenant: Uuid, key: &str) -> Uuid {
+        sqlx::query_scalar(
+            "select role_id from core.effective_roles where tenant_id = $1 and key = $2",
+        )
+        .bind(tenant)
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// #69: inviting is member.manage-gated + role-subset-guarded; the pending row
+    /// stores only the token hash; list/revoke behave (revoked redeem = nothing);
+    /// a live invite redeems through the auth.users trigger on first sign-in.
+    #[tokio::test]
+    #[ignore = "requires local Supabase (55322)"]
+    async fn member_invite_lifecycle_and_trigger_redemption() {
+        use axum::extract::{Extension, Json, State};
+
+        let pool = pool().await;
+        let state = db_state(pool.clone());
+        let owner = Uuid::new_v4();
+        let tenant = create_org(&state, owner).await;
+        let owner_claims = fresh_claims(&pool, owner, tenant).await;
+        let member_role = role_id_by_key(&pool, tenant, "member").await;
+        let owner_role = role_id_by_key(&pool, tenant, "owner").await;
+        let email = format!("invitee-{}@example.test", Uuid::new_v4());
+
+        // Plain member (in tenant, no member.manage) → 403, no row written.
+        let plain = Uuid::new_v4();
+        sqlx::query("insert into core.profiles (id) values ($1)")
+            .bind(plain)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into core.memberships (profile_id, tenant_id, assigned_by) \
+             values ($1, $2, 'test')",
+        )
+        .bind(plain)
+        .bind(tenant)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let refused = super::members_invite(
+            Extension(fresh_claims(&pool, plain, tenant).await),
+            State(state.clone()),
+            Json(super::InviteMember {
+                email: email.clone(),
+                role_id: member_role,
+            }),
+        )
+        .await;
+        assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
+        let rows: i64 =
+            sqlx::query_scalar("select count(*) from core.member_invites where tenant_id = $1")
+                .bind(tenant)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "no invite row without member.manage");
+
+        // Owner invites as member → pending row, hashed token, audit row.
+        let res = super::members_invite(
+            Extension(owner_claims.clone()),
+            State(state.clone()),
+            Json(super::InviteMember {
+                email: email.clone(),
+                role_id: member_role,
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let (status, body) = call(res).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let invite_id: Uuid = Uuid::parse_str(body["invite_id"].as_str().unwrap()).unwrap();
+        let (token_hash, status_col): (String, String) =
+            sqlx::query_as("select token_hash, status from core.member_invites where id = $1")
+                .bind(invite_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status_col, "pending");
+        assert_eq!(token_hash.len(), 64, "sha256 hex, never the raw token");
+        let audited: i64 = sqlx::query_scalar(
+            "select count(*) from audit.audit_events where tenant_id = $1 and action = 'member.invite'",
+        )
+        .bind(tenant)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1);
+
+        // Subset guard: a member.manage-only actor cannot invite with the owner role.
+        let inviter = Uuid::new_v4();
+        sqlx::query("insert into core.profiles (id) values ($1)")
+            .bind(inviter)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into core.memberships (profile_id, tenant_id, assigned_by) \
+             values ($1, $2, 'test')",
+        )
+        .bind(inviter)
+        .bind(tenant)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mm_role: Uuid = sqlx::query_scalar(
+            "insert into core.roles (tenant_id, key, name, is_system, created_by) \
+             values ($1, $2, 'Inviter', false, 'test') returning id",
+        )
+        .bind(tenant)
+        .bind(format!("inviter-{inviter}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into core.role_permissions (tenant_id, role_id, capability) \
+             values ($1, $2, 'member.manage')",
+        )
+        .bind(tenant)
+        .bind(mm_role)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into core.profile_roles (tenant_id, profile_id, role_id, assigned_by) \
+             values ($1, $2, $3, 'test')",
+        )
+        .bind(tenant)
+        .bind(inviter)
+        .bind(mm_role)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let escalated = super::members_invite(
+            Extension(fresh_claims(&pool, inviter, tenant).await),
+            State(state.clone()),
+            Json(super::InviteMember {
+                email: format!("sneaky-{}@example.test", Uuid::new_v4()),
+                role_id: owner_role,
+            }),
+        )
+        .await;
+        assert_eq!(escalated.status(), axum::http::StatusCode::FORBIDDEN);
+
+        // Pending list shows it (without token material); revoke flips status once.
+        let listed =
+            super::members_list_invites(Extension(owner_claims.clone()), State(state.clone()))
+                .await;
+        let (status, body) = call(listed).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let invites = body["invites"].as_array().unwrap();
+        assert_eq!(invites.len(), 1, "{body}");
+        assert_eq!(invites[0]["email"], email);
+        assert!(
+            body.to_string().find(&token_hash).is_none(),
+            "hash never listed"
+        );
+
+        let revoked = super::members_revoke_invite(
+            Extension(owner_claims.clone()),
+            State(state.clone()),
+            Json(super::RevokeInvite { invite_id }),
+        )
+        .await;
+        assert_eq!(revoked.status(), axum::http::StatusCode::OK);
+        let again = super::members_revoke_invite(
+            Extension(owner_claims.clone()),
+            State(state.clone()),
+            Json(super::RevokeInvite { invite_id }),
+        )
+        .await;
+        assert_eq!(again.status(), axum::http::StatusCode::NOT_FOUND);
+
+        // Re-invite (rotates), then redeem: first sign-in lands in the tenant.
+        let res = super::members_invite(
+            Extension(owner_claims.clone()),
+            State(state.clone()),
+            Json(super::InviteMember {
+                email: email.clone(),
+                role_id: member_role,
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let newcomer = Uuid::new_v4();
+        sqlx::query("insert into auth.users (id, email) values ($1, $2)")
+            .bind(newcomer)
+            .bind(email.to_uppercase())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let redeemed_tenant: Option<Uuid> =
+            sqlx::query_scalar("select tenant_id from core.memberships where profile_id = $1")
+                .bind(newcomer)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(redeemed_tenant, Some(tenant), "invite must land membership");
+        let has_role: bool = sqlx::query_scalar(
+            "select exists(select 1 from core.profile_roles \
+             where tenant_id = $1 and profile_id = $2 and role_id = $3)",
+        )
+        .bind(tenant)
+        .bind(newcomer)
+        .bind(member_role)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(has_role, "invited role must be assigned on redemption");
+        let inv_status: String = sqlx::query_scalar(
+            "select status from core.member_invites where tenant_id = $1 and lower(email) = $2 \
+             order by created_at desc limit 1",
+        )
+        .bind(tenant)
+        .bind(email.clone())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(inv_status, "accepted");
+
+        // Cleanup extra members first (memberships.tenant_id is RESTRICT).
+        for extra in [plain, inviter, newcomer] {
+            let _ = sqlx::query("delete from core.profile_roles where profile_id = $1")
+                .bind(extra)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("delete from core.memberships where profile_id = $1")
+                .bind(extra)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("delete from core.profiles where id = $1")
+                .bind(extra)
+                .execute(&pool)
+                .await;
+        }
+        let _ = sqlx::query("delete from auth.users where id = $1")
+            .bind(newcomer)
+            .execute(&pool)
+            .await;
+        drop_org(&pool, tenant, owner).await;
     }
 }

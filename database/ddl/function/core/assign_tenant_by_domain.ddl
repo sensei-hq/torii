@@ -16,6 +16,7 @@ as $$
 declare
   v_tenant_id uuid;
   v_member    uuid;
+  v_invite    record;
 begin
   -- (1) identity anchor for every user.
   insert into core.profiles (id) values (NEW.id) on conflict (id) do nothing;
@@ -24,6 +25,34 @@ begin
   if exists (select 1 from core.memberships where profile_id = NEW.id) then
     return NEW;
   end if;
+
+  -- (1b) #69: a pending, unexpired member invite for this email wins over the
+  -- domain guess — land in the inviting tenant with the invited role, mark the
+  -- invite accepted. Wrapped so a redeem failure falls through to (2) instead
+  -- of rolling back signup (must never raise).
+  begin
+    select id, tenant_id, role_id into v_invite
+      from core.member_invites
+     where lower(email) = lower(NEW.email)
+       and status = 'pending'
+       and expires_at > now()
+     order by created_at desc
+     limit 1;
+    if found then
+      insert into core.memberships (profile_id, tenant_id, assigned_by)
+        values (NEW.id, v_invite.tenant_id, 'invite')
+        on conflict (profile_id) do nothing;
+      insert into core.profile_roles (tenant_id, profile_id, role_id, assigned_by)
+        values (v_invite.tenant_id, NEW.id, v_invite.role_id, 'invite')
+        on conflict do nothing;
+      update core.member_invites
+         set status = 'accepted', accepted_at = now(), accepted_profile_id = NEW.id
+       where id = v_invite.id;
+      return NEW;
+    end if;
+  exception when others then
+    null;  -- fall through to the domain match below
+  end;
 
   -- (2) match the email domain against an active tenant.
   select id into v_tenant_id

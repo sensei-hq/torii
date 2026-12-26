@@ -36,8 +36,7 @@ the one DONE screen** and even uses the real C6 judge (`/v1/judge`). Yet:
   client-only password auth, not the mock's OAuth/magic-link.
 
 So unlike Seiki (real-data-but-shallow admin screens), Torii is **earlier**: the plumbing exists in
-`lib/` but only Ask/Playground/Compare/Home/Activity consume it. Workflows is an *intentional* v2
-placeholder (agents are design-only for v1), not a gap.
+`lib/` but only Ask/Playground/Compare/Home/Activity consume it. Workflows is a §12(a) v1-minimum surface (#52 desktop run screens over the #51 orchestrator API) — currently a preview card pending that API, so it reads as a gap against §12(a) (amended 2026-12-26), not a by-design deferral.
 
 ## Status (10 screens)
 
@@ -49,12 +48,12 @@ placeholder (agents are design-only for v1), not a gap.
 | Playground | Tools | PARTIAL | real one-shot inference; the entire RAG pipeline/inspector/meters/templates/tools is absent |
 | Compare | Tools | **DONE** | real multi-model inference + real C6 judge ranking; only cosmetic mock bits missing |
 | Local models | Tools | PARTIAL | read-only installed list real; no download/remove/set-default/HW/storage/fit (no backend commands) |
-| Workflows | Tools | STUB *(by design)* | intentional v2 preview — agents/DAG design-only for v1 |
+| Workflows | Tools | STUB *(v1 pending #51/#52)* | v2-preview card; §12(a) v1 minimum (run screens over orchestrator API) not yet wired |
 | Activity | You | PARTIAL | real request table + stats; no budget ceiling/cascade, "why this model" trace, increase flow, filters |
 | Settings | You | PARTIAL | real account + working sign-out; the whole preferences surface (theme/answering/notifications) unbuilt |
 | Signin | Entry | PARTIAL | real password auth; no OAuth/magic-link/SAML, demo persona picker, or Seiki cross-link |
 
-**Tally:** 1 DONE · 7 PARTIAL · 2 STUB (one by design).
+**Tally:** 1 DONE · 7 PARTIAL · 2 STUB (Workflows pending the §12(a) v1 minimum, #51/#52).
 
 ## Shell / nav
 `DesktopShell.svelte` faithfully reproduces the mock's three rail groups (`app.jsx`): **Workspace**
@@ -84,8 +83,8 @@ Real, arguably richer than the mock: 2–4 columns each run for real in parallel
 ### Local models — PARTIAL
 Real: read-only installed list via `gateway.listModels()` → Tauri `list_models` (all `local:true`). The "default" pill is a hardcoded `gemma2:2b`. Missing: **device HW card**, **storage** meter, **download** (available registry + memory-fit estimate + progress), **set-default / update / remove**, admin-blocked rows. Confirmed the **backend commands don't exist** — the Tauri handler exposes only `infer`/`list_models`/`gateway_status`.
 
-### Workflows — STUB (by design)
-A `PageHeader` + one static "v2 preview — designed in v1, ship in v2, no runtime yet" card. The mock is a full Tools/Workflows product (index + List/**DAG-canvas** builder + Runs trace + Governance + agent builder). Intentionally deferred per the agents-design-only decision — flagged here for completeness, not as a defect.
+### Workflows — STUB (v1 pending #51/#52)
+A `PageHeader` + one static "v2 preview — designed in v1, ship in v2, no runtime yet" card. The mock is a full Tools/Workflows product (index + List/**DAG-canvas** builder + Runs trace + Governance + agent builder). Amended 2026-12-26 (§12(a)): the v1 minimum is desktop run screens over the orchestrator API (#51/#52); until then this is a genuine gap tracked there, not a by-design deferral.
 
 ### Activity — PARTIAL
 Real: `api.requests(100)` → 3 stat cards (Requests/On-device/Spend) + a "Recent requests" table with loading/error/empty. Missing (what makes it the *member* Activity view): the personal **budget ceiling + cascade** (a matching `/v1/budgets` endpoint exists but isn't called), the **request-increase flow**, the **"why this model" trace**, and filters/search/space/date + Outcome/Device/Requested→Served columns + CSV export.
@@ -112,7 +111,7 @@ Real: email+password → `session.signInWithPassword` (client-only Supabase sess
 - **WS-5 · Personal shell + auth polish.** Settings preferences surface; Signin auth-method decision
   (adopt OAuth/magic-link like Seiki, or keep client-only password?); shell chrome (EnvChip,
   search/notifications).
-- *(Workflows = deferred to v2 by decision — not a workstream.)*
+- *(Workflows v1 minimum = #51/#52 desktop run screens over the orchestrator API; the full X2 runtime stays v2.)*
 
 ## Suggested priority (dependency-aware)
 1. **WS-3** budget cascade + the shared **per-call trace** schema — cheap, high personal value, and

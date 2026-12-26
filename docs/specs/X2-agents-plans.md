@@ -1,11 +1,13 @@
 # X2 · Agents & plans — Spec
 
-**Module:** [X2](../modules/X2-agents-plans.md) · **Plane:** Cross-cutting (X) · **Status:** **Design-only in v1** (runtime v2)
+**Module:** [X2](../modules/X2-agents-plans.md) · **Plane:** Cross-cutting (X) · **Status:** **AMENDED 2026-12-26 — v1 runtime minimum (DECISIONS §12(a)); the 2026-07-23 design-only ruling below is superseded where it conflicts**
 **Depends on (v1, design):** W2 member console (owns the nav slot), W4 design system, the existing `view-workflows.jsx` + `view-workflows-builder.jsx` mockups · **Depends on (v2, runtime):** C1 (hot path / execute), C4 (governance + W5 tool-egress redaction), C5 (retrieval + collaborative-doc runtime), C6 (quality signals + the interaction-intelligence go-between), X1 (MCP tool invocation + allow-list), C3 (budget reserve per agent step) · **Enables (v2):** collaborative document editing (§3a), the interaction-intelligence go-between (§3b/C6)
 **Date:** 2026-07-23 · **Authoritative record:** [`../DECISIONS.md`](../DECISIONS.md) §1 (#3), §3a, §3b · **Schema:** [`F1-data-model.md`](./F1-data-model.md) · **Signals:** [`C6-quality-signals.md`](./C6-quality-signals.md)
 
 ---
 
+> **AMENDED 2026-12-26 (§12(a)).** The agent runtime is v1 with a minimum set — #47 gate/signal authorization, DLP on agent egress, #51 the run/agent HTTP API over the orchestrator (retiring X2's own runtime design, AG-16), #48 always-on workers, #52 desktop run screens. The banner below is the superseded 2026-07-23 record.
+>
 > **Scope banner (ratified 2026-07-23).** Agents & workflows are **design-only in v1** (DECISIONS §1 decision #3). X2 **owns** the two existing mockup screens — `view-workflows.jsx` (index + detail + runs + the **Review & approval / HITL** surface) and `view-workflows-builder.jsx` (List builder, DAG Canvas, agent builder) — plus the **design-only collaborative-doc-edit surfaces** whose *runtime* ships with X2 in v2. **No** runtime tables enter the v1 F1 cut (`plans` / `planned_tasks` / `planned_task_interactions` stay deferred). This spec **corrects** the earlier module-seed claim that these screens are "not in the current mockups" — they exist and are canonical. Sections 4b/5b/6b/7 sketch the **v2 runtime** as forward design so the v1 surfaces and the F1/C-plane contracts line up when the runtime lands.
 
 ---
@@ -38,7 +40,7 @@ Out of scope here: the F1 DDL for the deferred/v2 tables (F1 implementation plan
 - **Own the design-only collaborative-doc surfaces** (comments, suggestion/correction review, chat-to-edit, per-doc collaborator roles) — mockup-review item 20 — coordinated with C5's document-center design so both sides render one consistent surface.
 - **Design the v2 go-between affordances** (mockup-review items 41, 53) as non-functional previews.
 - **Fix the mockup drift** attributed to X2 (mockup-review item 25): keep the screens design-only, badge agent runtime "v2 · preview", ensure a nav owner.
-- **Guarantee the negative invariant:** no runtime tables, no agent backend, no metered agent call ships in v1. This is a build gate for F1 (the deferred tables stay out of the cut) and for C1 (no `/v1/agents` route).
+- **Guarantee the negative invariant:** no runtime tables, no agent backend, no metered agent call ships in v1. This is a build gate for F1 (the deferred tables stay out of the cut) and for C1 (no `/v1/agents` route). **AMENDED 2026-12-26:** the §12(a) v1 minimum runs over the orchestrator (#47/#51/#48) — no X2-owned runtime tables or X2 runtime design in v1; collaborative-doc edit runtime and the go-between remain v2.
 
 **v2 (forward design only in this spec):**
 

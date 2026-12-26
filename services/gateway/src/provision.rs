@@ -89,7 +89,8 @@ async fn catalog_seeded(pool: &PgPool) -> anyhow::Result<bool> {
 /// `dbd deploy`: resolve the source (GitHub tarball or local dir) → apply DDL → import seed →
 /// apply RLS policies. Idempotent (dbd tracks applied state). Mirrors sensei's bootstrap deploy.
 async fn deploy(db_url: &str, source: &str) -> anyhow::Result<()> {
-    let project_dir = resolve_source(source)
+    // no_cache: provisioning is rare and fail-closed — never serve a stale cached tarball.
+    let project_dir = resolve_source(source, true)
         .await
         .map_err(|e| anyhow!("db provision: source `{source}` resolution failed: {e}"))?;
     let config_path = project_dir.join("design.yaml");
@@ -117,7 +118,7 @@ async fn deploy(db_url: &str, source: &str) -> anyhow::Result<()> {
     // RLS is a separate dbd step (its own CLI subcommand + library fn), required for the security
     // premise (secret tables deny-all + service_role-only). A failed policy is fatal.
     tracing::info!("db provision: policies (RLS)");
-    let report = dbd_core::design::apply_policies(&adapter, &project_dir, false)
+    let report = dbd_core::design::apply_policies(&adapter, &project_dir, false, None)
         .await
         .map_err(|e| anyhow!("db provision: policies failed: {e}"))?;
     if !report.failed.is_empty() {

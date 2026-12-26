@@ -70,5 +70,5 @@ torii-core = { path = "../../crates/core" }
 vault = { package = "sensei-vault", git = "https://github.com/sensei-hq/gateway", tag = "v0.18.0", features = ["sqlx"] }
 # DB auto-provision on startup: dbd deploy (fetch schema from a GitHub ref → apply + import +
 # RLS policies) via the dbd-core library — same as the sensei daemon. `deploy` is a default feature.
-dbd-core = { git = "https://github.com/sensei-hq/dbd", tag = "v0.8.1" }
+dbd-core = { git = "https://github.com/sensei-hq/dbd", tag = "v0.27.5" }
 # MIG-2 will add `sensei-kernel` (capability traits / AdapterRegistry) when main.rs is migrated.

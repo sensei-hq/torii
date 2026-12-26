@@ -8,7 +8,7 @@ set search_path to core, extensions;
 -- email converts to a membership + profile_roles row in the inviting tenant
 -- with the invited role — instead of landing on /onboarding or a domain guess.
 create table if not exists member_invites (
-  id                    uuid        primary key default extensions.gen_random_uuid()
+  id                    uuid        primary key default gen_random_uuid()
 , tenant_id             uuid        not null references tenants(id) on delete cascade
 , email                 text        not null
 , role_id               uuid        not null references roles(id) on delete restrict

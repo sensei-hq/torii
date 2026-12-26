@@ -2622,6 +2622,71 @@ mod tests {
         assert_eq!(reserved, 0.0);
     }
 
+    /// #75 HTTP smoke (handler level, the shape CI runs): a priced chat on the operator
+    /// key lands exactly one ledger row and charges the allowance; once the allowance is
+    /// exhausted the next chat is refused (typed 403 `platform_allowance_exhausted`,
+    /// DECISIONS §12 (c)) and writes no further ledger row.
+    #[tokio::test]
+    #[ignore = "requires a database with the torii schema (DATABASE_URL)"]
+    async fn chat_smoke_ledger_row_then_exhausted_allowance_refused() {
+        use crate::keys::tests::{engine_with_options, EngineOptions, CLOUD};
+
+        let pool = test_pool().await;
+        let options = EngineOptions {
+            per_request_usd: Some(0.002),
+            ..Default::default()
+        };
+        let (gw, policy, _seen) =
+            engine_with_options(&[CLOUD], &crate::keys::OperatorKeyAllowance::All, options).await;
+        let (state, tenant, actor) = org_with_allowance(&pool, gw, policy, 0.002).await;
+        let ledger_rows = |pool: sqlx::PgPool, tenant: Uuid| async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from metering.inference_calls where tenant_id = $1",
+            )
+            .bind(tenant)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+
+        let first = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state.clone()),
+            Json(chat_chain_req()),
+        )
+        .await;
+        let rows_after_first = ledger_rows(pool.clone(), tenant).await;
+        let (spent_after_first, _) = allowance_use(&pool, tenant).await;
+
+        let second = post_chat(
+            Extension(owner_claims(tenant, actor)),
+            State(state),
+            Json(chat_chain_req()),
+        )
+        .await;
+        let rows_after_second = ledger_rows(pool.clone(), tenant).await;
+        drop_org(&pool, tenant, actor).await;
+
+        assert!(first.is_ok(), "first chat within allowance must serve");
+        assert_eq!(
+            rows_after_first, 1,
+            "exactly one ledger row for the served call"
+        );
+        assert!(
+            (spent_after_first - 0.002).abs() < 1e-9,
+            "allowance charged: {spent_after_first}"
+        );
+        match second {
+            Err((code, _msg)) => assert_eq!(
+                code,
+                axum::http::StatusCode::FORBIDDEN,
+                "exhausted allowance must refuse (typed platform_allowance_exhausted)"
+            ),
+            Ok(_) => panic!("exhausted allowance must refuse, not serve"),
+        }
+        assert_eq!(rows_after_second, 1, "a refused call writes no ledger row");
+    }
+
     /// A call served on the operator's key whose cost is unknown (an unpriced model, or no
     /// usage reported) is charged the hold it reserved, never nothing.
     #[tokio::test]

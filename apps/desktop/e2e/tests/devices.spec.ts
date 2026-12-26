@@ -7,9 +7,12 @@ import { test, expect } from '../fixtures'
 // deterministic per nonce, and different nonces give different signatures.
 
 async function invokeDevice(tauriPage: any, cmd: string, args: Record<string, unknown> = {}): Promise<any> {
-	return tauriPage.evaluate(
-		`window.__TAURI__.core.invoke(${JSON.stringify(cmd)}, ${JSON.stringify(args)})`
-	)
+	// The app exposes no global Tauri IPC object; devices.ts installs this IS_E2E-only hook.
+	const call =
+		cmd === 'device_pubkey'
+			? 'window.__toriiDevices.pubkey()'
+			: `window.__toriiDevices.sign(${JSON.stringify(args.nonce)})`
+	return tauriPage.evaluate(`(${call})`)
 }
 
 test.describe('Devices — keychain enrollment key', () => {

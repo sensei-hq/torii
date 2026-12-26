@@ -70,6 +70,16 @@ const defaultDeps: EnrollDeps = {
  * the caller: sign-in must not hard-fail on enrollment errors, but the caller
  * logs them — a silent no-op would hide a broken fleet row.
  */
+// E2E seam (IS_E2E folds false in prod builds, so this is eliminated there): the Tauri
+// e2e specs drive commands through this hook because the app does not expose the global
+// Tauri IPC object. Only the public artifacts cross — pubkey + signatures, never the key.
+if (IS_E2E) {
+	;(globalThis as unknown as { __toriiDevices?: unknown }).__toriiDevices = {
+		pubkey: () => invoke<string>('device_pubkey'),
+		sign: (nonce: string) => invoke<string>('device_sign_challenge', { nonce })
+	}
+}
+
 export async function enrollThisDevice(deps: EnrollDeps = defaultDeps): Promise<EnrollResult> {
 	if (deps.isE2E) return { enrolled: false, skipped: true }
 	const pubkey = await deps.getPubkey()

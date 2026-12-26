@@ -25,6 +25,26 @@ fn sign_nonce_b64(seed: &[u8; 32], nonce: &[u8]) -> String {
 
 /// Load the device signing seed from the OS keychain, generating and storing
 /// one on first run. The seed itself never leaves Rust.
+///
+/// E2E builds (`e2e-testing`) back the seed with a process-local store instead:
+/// the OS keychain prompts interactively on first access, which a headless
+/// Tauri e2e run cannot answer. Same single auditable seam as the frontend's
+/// `IS_E2E` — the real keychain path is the only store in production builds.
+#[cfg(feature = "e2e-testing")]
+fn load_or_create_seed() -> Result<[u8; 32], String> {
+    use std::sync::{Mutex, OnceLock};
+    static SEED: OnceLock<Mutex<[u8; 32]>> = OnceLock::new();
+    let cell = SEED.get_or_init(|| {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).expect("OS randomness unavailable in e2e store");
+        Mutex::new(seed)
+    });
+    Ok(*cell.lock().expect("e2e seed mutex poisoned"))
+}
+
+/// Load the device signing seed from the OS keychain, generating and storing
+/// one on first run. The seed itself never leaves Rust.
+#[cfg(not(feature = "e2e-testing"))]
 fn load_or_create_seed() -> Result<[u8; 32], String> {
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER)
         .map_err(|e| format!("keychain entry unavailable: {e}"))?;

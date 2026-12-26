@@ -794,6 +794,10 @@ pub struct LightDeps {
     /// `metering.inference_calls` attributed to the run. `None` on the memory backend, which
     /// has no ledger table: a store-less boot stays byte-identical.
     pub metering: Option<Arc<dyn gateway::store::GatewayStore>>,
+    /// AG-10 (#47): the identity-store pool and resolved tenant, for the heavy
+    /// executor's authorizer and operator issuer. `None` on the memory backend.
+    pub pool: Option<sqlx::PgPool>,
+    pub tenant_id: Option<uuid::Uuid>,
 }
 
 impl LightDeps {
@@ -858,12 +862,14 @@ async fn open_stores(env: &EnvConfig) -> Result<Stores, CliError> {
                     scheduler_store: scheduler.clone(),
                     journal: Arc::new(stores.journal),
                     config_source: Arc::new(stores.config),
-                    gateway_config: Some(Arc::new(CatalogGatewayConfigSource::new(pool))),
+                    gateway_config: Some(Arc::new(CatalogGatewayConfigSource::new(pool.clone()))),
                     ranking: Some(ranking),
                     wake_attempts: scheduler,
                     content: Arc::new(stores.content),
                     charges: Some(charges),
                     metering: Some(metering),
+                    pool: Some(pool),
+                    tenant_id: Some(tenant_id),
                 },
                 context: Arc::new(stores.context),
             })
@@ -892,6 +898,8 @@ async fn open_stores(env: &EnvConfig) -> Result<Stores, CliError> {
                     charges: None,
                     // No ledger table to write: the memory backend is the gap by design.
                     metering: None,
+                    pool: None,
+                    tenant_id: None,
                 },
                 context: Arc::new(InMemoryContextStore::new(content)),
             })
@@ -1220,6 +1228,27 @@ pub(crate) async fn heavy_with(
         // catalog's answer cannot change mid-run — while the registry the selector reads
         // for its menu descriptions is the same pinned handle every run uses.
         .with_planner_selector(planner_selector);
+
+    // AG-10 (#47): human answers are authorized against core identities, and runs
+    // this binary submits carry the operator (`TORII_USER`) as their journaled
+    // issuer — the identity the answer APIs fall back to when a gate has no
+    // approver list. Memory backend: no identity store, stays trust-based.
+    if let Some(pool) = &light.pool {
+        executor = executor.with_authorizer(Arc::new(torii_core::identity::CoreAuthorizer::new(
+            pool.clone(),
+        )));
+        if let (Some(user), Some(tenant_id)) = (user_from_env(), light.tenant_id) {
+            match torii_core::identity::resolve_operator_principal(pool, tenant_id, &user).await {
+                Ok(principal) => executor = executor.with_issuer(principal),
+                Err(e) => {
+                    tracing::warn!(
+                        "{ENV_USER} does not resolve to a user of this tenant ({e}); \
+                         runs will carry no issuer"
+                    )
+                }
+            }
+        }
+    }
 
     if let Some(root) = workspace_root {
         executor = executor.with_workspace_root(root);

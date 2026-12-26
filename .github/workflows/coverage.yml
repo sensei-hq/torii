@@ -220,6 +220,10 @@ jobs:
       # build stubs auth/inference (VITE_E2E), so placeholder values suffice.
       - name: Seed desktop .env for the build
         run: cp -n apps/desktop/.env.example apps/desktop/.env
+      # @srsholmes/tauri-playwright drives chromium.connectOverCDP — Playwright
+      # still requires its pinned chromium build present (dev machines cache it).
+      - name: Install Playwright chromium
+        run: bunx playwright install chromium
       - name: Desktop Tauri e2e (built binary)
         run: bun run --filter @torii/desktop test:e2e
 

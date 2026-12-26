@@ -21,6 +21,7 @@
     "@torii/core": "workspace:*",
     "kavach": "^1.4.0",
     "@kavach/adapter-supabase": "^1.4.0",
+    "@kavach/logger": "^1.4.0",
     "@kavach/vite": "^1.4.0",
     "@kavach/sentry": "^1.4.0",
     "@supabase/supabase-js": "^2.112.3",

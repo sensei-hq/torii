@@ -28,6 +28,7 @@
       "version": "0.1.1",
       "dependencies": {
         "@kavach/adapter-supabase": "^1.4.0",
+        "@kavach/logger": "^1.4.0",
         "@kavach/sentry": "^1.4.0",
         "@kavach/vite": "^1.4.0",
         "@rokkit/actions": "^1.16.5",

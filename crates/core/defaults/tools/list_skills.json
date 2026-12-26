@@ -15,7 +15,8 @@
     "caps": {
       "cpu_ms": null,
       "mem_bytes": null,
-      "wall_ms": null
+      "wall_ms": null,
+      "output_bytes": null
     }
   },
   "activation": "Always",

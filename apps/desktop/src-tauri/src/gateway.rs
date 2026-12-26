@@ -154,6 +154,8 @@ pub(crate) fn baseline_local_config() -> GatewayConfig {
             headers: HashMap::new(),
             // gateway v0.17.0: the router id is the adapter id (`embedded-llama`).
             adapter: None,
+            // gateway v0.18.0 (#237): the embedded engine runs on-device.
+            plane: Plane::Local,
         },
     );
 

@@ -2072,6 +2072,7 @@ mod tests {
                     enabled: true,
                     timeout_ms: None,
                     headers: Default::default(),
+                    plane: Default::default(),
                 },
             );
         }

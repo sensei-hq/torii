@@ -665,6 +665,7 @@ mod tests {
                 timeout_ms: None,
                 headers: Default::default(),
                 adapter: None,
+                plane: Plane::Cloud,
             },
         );
         cfg.models.insert(

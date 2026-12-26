@@ -6416,6 +6416,7 @@ dependencies = [
 [[package]]
 name = "sensei-cloud-providers"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -6435,6 +6436,7 @@ dependencies = [
 [[package]]
 name = "sensei-gateway"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -6457,6 +6459,7 @@ dependencies = [
 [[package]]
 name = "sensei-kernel"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6474,6 +6477,7 @@ dependencies = [
 [[package]]
 name = "sensei-local-engine"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "async-trait",
  "futures",
@@ -6493,6 +6497,7 @@ dependencies = [
 [[package]]
 name = "sensei-local-providers"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "async-trait",
  "futures",
@@ -6509,6 +6514,7 @@ dependencies = [
 [[package]]
 name = "sensei-orchestrator"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6533,6 +6539,7 @@ dependencies = [
 [[package]]
 name = "sensei-orchestrator-core"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6548,6 +6555,7 @@ dependencies = [
 [[package]]
 name = "sensei-orchestrator-store"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6559,6 +6567,7 @@ dependencies = [
 [[package]]
 name = "sensei-orchestrator-testkit"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "chrono",
  "sensei-orchestrator-core",
@@ -6571,6 +6580,7 @@ dependencies = [
 [[package]]
 name = "sensei-vault"
 version = "0.18.0"
+source = "git+https://github.com/sensei-hq/gateway?tag=v0.18.0#0dad2a6278fdfd602272fd47ff628c55a4bada1c"
 dependencies = [
  "aes-gcm",
  "async-trait",

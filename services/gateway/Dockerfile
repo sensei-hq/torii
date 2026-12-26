@@ -29,18 +29,11 @@ COPY services ./services
 COPY crates ./crates
 
 # Prep the workspace manifest for a cloud-only gateway build:
-#  1. Strip the dev-in-place [patch] (points sensei-* at the sibling repo ../gateway, absent
-#     here) so the build resolves the git dependency at the pinned tag
-#     (services/gateway/Cargo.toml, currently tag = "v0.4.8").
-#  2. Drop the `apps/desktop/src-tauri` workspace member — the Tauri desktop app. Cargo parses
+#  1. Drop the `apps/desktop/src-tauri` workspace member — the Tauri desktop app. Cargo parses
 #     EVERY member even for `-p torii-gateway`, and that member's [lib] source isn't copied,
 #     so keep it out of `members` entirely (the gateway doesn't depend on it).
 # Prep the workspace manifest for a cloud-only gateway build, then build the gateway
-# (not the Tauri desktop member):
-#  1. Strip the dev-in-place [patch] (points sensei-* at the sibling repo ../gateway, absent
-#     here) so the build resolves the git dependency at the pinned tag
-#     (services/gateway/Cargo.toml, currently tag = "v0.4.8").
-#  2. Drop the `apps/desktop/src-tauri` workspace member — the Tauri desktop app. Cargo parses
+# (not the Tauri desktop member): drop the `apps/desktop/src-tauri` workspace member — the Tauri desktop app. Cargo parses
 #     EVERY member even for `-p torii-gateway`, and that member's [lib] source isn't copied,
 #     so keep it out of `members` entirely (the gateway doesn't depend on it).
 # Build identity for /health. `.dockerignore` excludes .git (36 MB of context, and copying it
@@ -53,8 +46,7 @@ COPY crates ./crates
 ARG GIT_SHA=unknown
 ENV GIT_SHA=$GIT_SHA
 
-RUN sed -i '/^\[patch\./,/^$/d' Cargo.toml && \
-    sed -i -E 's#"apps/desktop/src-tauri",[[:space:]]*##' Cargo.toml && \
+RUN sed -i -E 's#"apps/desktop/src-tauri",[[:space:]]*##' Cargo.toml && \
     cargo build --release -p torii-gateway && \
     cp target/release/torii-gateway /torii-gateway
 

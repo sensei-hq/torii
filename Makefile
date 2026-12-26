@@ -11,7 +11,19 @@
 ## Cargo workspace: Cargo.toml at monorepo root → target/ at monorepo root
 
 .PHONY: install build test check lint fmt fmt-check clippy rust-lint hooks e2e clean clean-cache clean-all sweep help bump \
-        gateway-build gateway-service gateway-restart gateway-stop gateway-logs gateway-status
+        gateway-build gateway-service gateway-restart gateway-stop gateway-logs gateway-status dev-patch dev-unpatch
+
+
+# ── Dev-in-place gateway patch (#74) ──────────────────────────────────────────
+
+dev-patch: ## Patch sensei-* deps to the sibling ../gateway checkout (.cargo/config.toml, gitignored)
+	@cp .cargo/config.toml.example .cargo/config.toml
+	@echo "dev-patch active: sensei-* resolve to ../gateway/crates/* (make dev-unpatch to restore)"
+
+dev-unpatch: ## Remove the dev patch and restore the committed Cargo.lock
+	@rm -f .cargo/config.toml
+	@git checkout -- Cargo.lock 2>/dev/null || true
+	@echo "dev-patch removed; Cargo.lock restored to the committed (git-tag) resolution"
 
 # ── Help ──────────────────────────────────────────────────────────────────────
 

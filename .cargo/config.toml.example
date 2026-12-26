@@ -1,0 +1,14 @@
+# Dev-in-place patch (#74): `make dev-patch` copies this file to .cargo/config.toml
+# (gitignored). Every sensei-* package resolves to the sibling gateway checkout instead
+# of the pinned git tag. Cargo.lock churns locally while active — `make dev-unpatch`
+# removes this file and restores the committed lockfile.
+[patch."https://github.com/sensei-hq/gateway"]
+sensei-gateway             = { path = "../gateway/crates/gateway" }
+sensei-local-engine        = { path = "../gateway/crates/local-engine" }
+sensei-local-providers     = { path = "../gateway/crates/local-providers" }
+sensei-vault               = { path = "../gateway/crates/vault" }
+sensei-orchestrator-core   = { path = "../gateway/crates/orchestrator-core" }
+sensei-orchestrator-testkit = { path = "../gateway/crates/orchestrator-testkit" }
+sensei-orchestrator        = { path = "../gateway/crates/orchestrator" }
+sensei-orchestrator-store  = { path = "../gateway/crates/orchestrator-store" }
+sensei-kernel              = { path = "../gateway/crates/kernel" }

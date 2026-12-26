@@ -61,7 +61,9 @@ monorepo/
     └── supabase/          ← schema, RLS policies, edge functions, migrations
 ```
 
-The Rust gateway engine lives in the external repo [`sensei-hq/gateway`](https://github.com/sensei-hq/gateway) as six `sensei-*` crates (`sensei-kernel`, `sensei-gateway`, `sensei-cloud-providers`, `sensei-local-engine`, `sensei-local-providers`, `sensei-kokoro`), pinned at **`v0.4.6`** and consumed via a git tag + `[patch]` for in-place dev. The central service wraps `sensei-gateway`; the desktop app additionally embeds the local-engine crates. (There is no `gateway-embedded` crate and no `InferenceAdapter` trait — the engine uses capability-segregated traits.)
+The Rust gateway engine lives in the external repo [`sensei-hq/gateway`](https://github.com/sensei-hq/gateway) as six `sensei-*` crates (`sensei-kernel`, `sensei-gateway`, `sensei-cloud-providers`, `sensei-local-engine`, `sensei-local-providers`, `sensei-kokoro`), pinned at **`v0.18.0`** and consumed via git tags. For in-place dev against a sibling
+`../gateway` checkout, run `make dev-patch` (writes the gitignored `.cargo/config.toml`;
+`make dev-unpatch` restores the committed lockfile). The central service wraps `sensei-gateway`; the desktop app additionally embeds the local-engine crates. (There is no `gateway-embedded` crate and no `InferenceAdapter` trait — the engine uses capability-segregated traits.)
 
 ## Status
 

@@ -96,3 +96,6 @@ apps/desktop/src-tauri/capabilities/e2e-testing.json
 .qlty/plugin_cachedir
 .qlty/results
 .qlty/sources
+
+# Local dev-in-place patch (make dev-patch) — never committed (#74)
+.cargo/config.toml

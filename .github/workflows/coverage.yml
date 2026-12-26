@@ -222,7 +222,10 @@ jobs:
         run: cp -n apps/desktop/.env.example apps/desktop/.env
       # @srsholmes/tauri-playwright drives chromium.connectOverCDP — Playwright
       # still requires its pinned chromium build present (dev machines cache it).
+      # Run INSIDE apps/desktop: the workspace holds two @playwright/test copies
+      # and only the desktop one matches this suite's browser revision.
       - name: Install Playwright chromium
+        working-directory: apps/desktop
         run: bunx playwright install chromium
       - name: Desktop Tauri e2e (built binary)
         run: bun run --filter @torii/desktop test:e2e

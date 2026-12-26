@@ -14,6 +14,7 @@ pub mod registry;
 pub mod registry_dir;
 pub mod results;
 pub mod run_budget;
+pub mod scheduler_boot;
 pub mod stores;
 
 pub use config::load_gateway_config;

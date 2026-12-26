@@ -70,17 +70,17 @@ pub async fn post_judge(
         let est = crate::budgets::estimate(200, 512);
         let score = match crate::budgets::reserve(&state.pool, tenant, node, est, None).await {
             Ok(hold) => {
-                match crate::judge::execute_judge(&state, tenant, &body.question, &a.content).await
-                {
-                    Some(run) => {
-                        let _ = crate::budgets::commit(&state.pool, tenant, hold, run.cost).await;
-                        run.score
-                    }
-                    None => {
-                        let _ = crate::budgets::release(&state.pool, tenant, hold).await;
-                        None
-                    }
-                }
+                let (st, tenant, question, content) =
+                    (state.clone(), tenant, body.question.clone(), a.content);
+                let call = async move {
+                    crate::judge::execute_judge(&st, tenant, &question, &content)
+                        .await
+                        .ok_or(())
+                };
+                hold.run(call, |run| run.cost)
+                    .await
+                    .ok()
+                    .and_then(|run| run.score)
             }
             // Over the hard cap — skip judging this answer (null), never overspend.
             Err(_) => None,

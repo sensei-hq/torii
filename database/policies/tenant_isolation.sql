@@ -35,6 +35,7 @@ begin
     ('public', 'space_members'),
     ('governance', 'nodes'),  -- §D Phase 5: was public.budget_nodes (budget cap facet)
     ('governance', 'settings'),
+    ('governance', 'platform_allowances'),  -- §12 (c): operator-set; the tenant reads its own
     -- devices: NOT tenant-wide — it has a bespoke own-vs-`device.manage` SELECT policy
     -- (devices_access in governance.sql). A generic `devices_read` here would OR with it
     -- and leak every in-tenant device to a plain member (O3-4).

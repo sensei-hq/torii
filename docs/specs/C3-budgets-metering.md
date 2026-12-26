@@ -74,6 +74,7 @@ The reservation ledger that makes hard caps concurrency-safe. One row per in-fli
 | `created_at` / `settled_at` | timestamptz | reserve / commit\|release time |
 
 `reserved` holds older than a TTL (default **120 s**, ≥ max provider timeout) are swept to `expired` by a reaper and their `reserved_amount` released (defends against a crashed C1 leaking headroom).
+As built: holds expire at `expires_at`. `budget_reserve` sets reserve + 5 min, a fallback for a holder that never renews; while a hold is unsettled the gateway renews it (`public.budget_extend_hold`, `expires_at = now() + ttl`) at once and then every third of its ttl, so a call that outlives any fixed TTL (slow model, fallback chain, retried commit) keeps its reserve, and a hold whose holder stopped lapses within one ttl of its last renewal. The ttl is operator config (`TORII_BUDGET_HOLD_TTL_SECS`, default 300 s), so it is no longer tied to provider timeouts. `budget_reserve` frees lapsed holds on its own path before the headroom check, and the gateway's background sweep calls `public.budget_expire_holds()` every 60 s. Both lock the path nodes in id order before the hold rows (`SKIP LOCKED`, re-checking each row once locked), so a hold being committed or released is never freed twice. A commit that arrives after its hold expired still records the spend (its reserve is not freed again). In C1 a hold is a guard: the metered provider call and its commit/release run on a task of their own (`Hold::run`, used by chat, tool turns, ask and judge; the stream path already settles on its own task), so a call that has started is settled with its actual cost even if the request goes away; a hold dropped before its call started is released. Commits retry transient DB errors with jittered backoff for a configurable window (`TORII_BUDGET_COMMIT_RETRY_SECS`, default 120 s); one still failing after that keeps being retried, with its hold renewed, until it lands. That retry lives in the gateway process: if the process stops while the database is unreachable, the hold lapses and that call's spend is not recorded. SIGTERM drains in-flight requests for a bounded time.
 
 ### 3.3 `public.inference_calls` (used — the single authoritative ledger)
 
@@ -146,7 +147,7 @@ pub enum BudgetError {
 }
 ```
 
-Idempotency: `reserve` is keyed on `idem` (the request/attempt id) via `budget_holds.idempotency_key`; a retried reserve returns the existing hold instead of double-holding. `commit`/`release` are idempotent on `hold_id` (no-op if already settled).
+Idempotency: `reserve` is keyed on `idem` (the request/attempt id) via `budget_holds.idempotency_key`; a retried reserve returns the existing hold instead of double-holding. `commit`/`release` are idempotent on `hold_id` (no-op if already settled; a commit on an `expired` hold records the spend once).
 
 ### 4.2 HTTP — C1 domain RPCs (gateway-mediated writes, DECISIONS §2 W1)
 

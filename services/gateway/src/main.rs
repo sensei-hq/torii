@@ -23,6 +23,7 @@ use gateway::adapters::AdapterRegistry;
 use gateway::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use gateway::Gateway;
 
+mod allowance; // §12 (c): what a self-serve org starts with (finite root budget)
 mod analytics; // O2: analytics query builders (group_by → denormalized column; window/bucket)
 mod apikeys; // H2: API-key generation + argon2 hash/verify (identity-bound)
 mod auth;
@@ -37,6 +38,7 @@ mod quality; // C6: quality-signal capture (one implicit batch per inference cal
 mod rag; // C5: RAG ingestion pipeline + hybrid retrieval (docs/plans/C5-rag-backend-build-plan.md)
 mod redact; // C4: secret/PII redaction (DLP, §2 W5)
 mod routes;
+mod shutdown; // graceful drain on SIGTERM/SIGINT so in-flight budget holds settle
 mod siem; // O1: background audit → SIEM streamer (per-tenant cursor, at-least-once)
 mod state;
 mod store;
@@ -165,7 +167,13 @@ async fn main() -> anyhow::Result<()> {
     // Load the real GatewayConfig from the Postgres config tables (Task 4).
     // Reads catalog.routers, catalog.models, and catalog.chains for the
     // platform tenant; logs router/model/chain counts on success.
-    let config = torii_core::load_gateway_config(&pool).await?;
+    let mut config = torii_core::load_gateway_config(&pool).await?;
+
+    // Operator provider keys serve tenants only on the routers the operator explicitly allows
+    // (TORII_OPERATOR_KEY_ROUTERS, default none — DECISIONS §12 (c)). Applied to the config
+    // before the engine is built, so an uncovered router has no operator key to present.
+    let allowance = keys::OperatorKeyAllowance::from_env();
+    let router_policy = keys::apply_operator_allowance(&mut config, &allowance);
 
     // C5 embedding chain (operator config — `TORII_EMBED_CHAIN`, `embedding` as the fallback),
     // checked against the catalog at boot, before Gateway::new moves the config: one model, a
@@ -197,25 +205,23 @@ async fn main() -> anyhow::Result<()> {
     // `EngineEmbedder` (config-driven embedding runs through the SAME engine).
     let gateway = Arc::new(Gateway::new(config, adapters, cb));
 
-    // Inject provider (BYOK) keys from the process environment (Task 5).
-    // F3 vault decryption is deferred; keys resolve via std::env::var.
+    // Operator keys for the allowed routers, from the process environment. Tenant keys are
+    // per request (F3 vault → `inject_tenant_credentials`).
     gateway
         .refresh_router_keys(keys::env_key_resolver(router_env.clone()))
         .await;
-    let resolved = router_env
-        .values()
-        .filter(|v| std::env::var(v).is_ok())
-        .count();
-    let total = router_env.len();
     tracing::info!(
-        "keys: {}/{} routers have a provider key in env",
-        resolved,
-        total
+        "{}",
+        keys::boot_summary(&allowance, &router_env, &router_policy, |var| {
+            std::env::var(var).is_ok_and(|v| !v.is_empty())
+        })
     );
 
     // F3 BYOK: build the per-tenant credential cache from the env KEK. An absent/invalid KEK
-    // ⇒ BYOK disabled (env/platform keys still serve) — the gateway still starts.
-    let tenant_keys = Arc::new(crate::state::build_tenant_key_cache(pool.clone()).await);
+    // ⇒ BYOK disabled: tenants' own credentials cannot be used, so only keyless and
+    // operator-allowed routers serve — the gateway still starts.
+    let (tenant_keys, byok_enabled) = crate::state::build_tenant_key_cache(pool.clone()).await;
+    let tenant_keys = Arc::new(tenant_keys);
 
     // C5 RAG wiring — config-driven, no-hardcoded-ops (chain / model / bucket from env):
     //   embedder  → the sensei engine over a named embedding chain (mock↔prod seam),
@@ -228,6 +234,7 @@ async fn main() -> anyhow::Result<()> {
             pool.clone(),
             tenant_keys.clone(),
             embed_chain.clone(),
+            router_policy.operator_served(),
         ));
     let object_store: Arc<dyn crate::rag::storage::ObjectStore> =
         Arc::new(crate::rag::storage::SupabaseStorage::from_env());
@@ -251,11 +258,18 @@ async fn main() -> anyhow::Result<()> {
         crate::rag::retrieve::HybridRetriever::new(pool.clone(), embedder.clone()),
     );
 
+    // §12 (c): the finite root budget a self-serve org is created with (operator setting).
+    let new_org = allowance::NewOrgDefaults::from_env();
+    tracing::info!("{new_org}");
+
     let state: SharedState = Arc::new(AppState {
         pool,
         gateway,
         jwks: RwLock::new(jwks),
         tenant_keys,
+        byok_enabled,
+        router_policy,
+        new_org,
         object_store,
         ingestor,
         retriever,
@@ -264,6 +278,8 @@ async fn main() -> anyhow::Result<()> {
 
     // O1: background audit → SIEM streamer (no-op until a `siem` notification_channel exists).
     siem::spawn(Arc::clone(&state));
+    // C3: background budget-period sweep (reserve/commit also roll periods over lazily).
+    budgets::spawn_period_sweep(Arc::clone(&state));
 
     // CORS: explicit method + header lists — wildcard is rejected by WKWebView/Safari
     let cors = CorsLayer::new()
@@ -404,6 +420,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/rbac/create-role", post(routes::rpc::rbac_create_role))
         .route("/orgs/create", post(routes::rpc::orgs_create))
         .route(
+            "/platform/allowances/get",
+            post(routes::rpc::platform_allowance_get),
+        )
+        .route(
+            "/platform/allowances/set",
+            post(routes::rpc::platform_allowance_set),
+        )
+        .route(
             "/orgs/transfer-ownership",
             post(routes::rpc::orgs_transfer_ownership),
         )
@@ -469,7 +493,9 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(format!("{}:{}", host, port)).await?;
     tracing::info!("torii-gateway listening on {}:{}", host, port);
-    axum::serve(listener, app).await?;
+    // Stop gracefully: on SIGTERM/SIGINT, stop accepting and let in-flight calls commit or release
+    // their budget holds, for a bounded time.
+    shutdown::serve_until(listener, app, shutdown::signal(), shutdown::drain_timeout()).await?;
 
     Ok(())
 }

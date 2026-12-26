@@ -6,6 +6,7 @@ import {
 	countDescendants,
 	isOverAllocated,
 	nodePct,
+	periodWindowLabel,
 	toneForPct
 } from './org-tree'
 import type { BudgetNode } from './api'
@@ -149,5 +150,35 @@ describe('countDescendants', () => {
 		])
 		expect(countDescendants(root)).toBe(2) // dept + user
 		expect(countDescendants(root.children[0])).toBe(1) // just the user
+	})
+})
+
+describe('periodWindowLabel', () => {
+	test('a monthly or weekly window reads as its start and end dates', () => {
+		const monthly = node({
+			period: 'monthly',
+			period_started_at: '2026-12-01T00:00:00+00:00',
+			period_ends_at: '2027-01-01T00:00:00+00:00'
+		})
+		expect(periodWindowLabel(monthly, 'UTC')).toBe('Dec 1 – Jan 1')
+		const weekly = node({
+			period: 'weekly',
+			period_started_at: '2026-12-21T09:30:00+00:00',
+			period_ends_at: '2026-12-28T09:30:00+00:00'
+		})
+		expect(periodWindowLabel(weekly, 'UTC')).toBe('Dec 21 – Dec 28')
+	})
+
+	test('a daily window also shows the time it turns over', () => {
+		const daily = node({
+			period: 'daily',
+			period_started_at: '2026-12-23T14:05:00+00:00',
+			period_ends_at: '2026-12-24T14:05:00+00:00'
+		})
+		expect(periodWindowLabel(daily, 'UTC')).toBe('Dec 23, 14:05 – Dec 24, 14:05')
+	})
+
+	test('no window from the server, no label', () => {
+		expect(periodWindowLabel(node(), 'UTC')).toBeNull()
 	})
 })

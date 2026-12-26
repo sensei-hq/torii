@@ -291,12 +291,20 @@ impl Embedder for WrongDimStubEmbedder {
 /// (default `mxbai-embed-large`, 1024-dim) + chain are operator config (no-hardcoded-ops); the same
 /// `EngineEmbedder` serves whether the chain binds an in-process embedded model (feature
 /// `embed-local`) or a cloud/ollama model.
+///
+/// An embedding has no tenant to charge a platform allowance to (DECISIONS §12 (c)), so it is
+/// never served on the operator's provider keys: the routers the operator allowance covers
+/// (`operator_routers`) are excluded from every embedding call.
 pub struct EngineEmbedder {
     gw: Arc<gateway::Gateway>,
     pool: sqlx::PgPool,
     keys: Arc<TenantKeyCache>,
     /// The boot-checked chain, or the reason it is unavailable.
     chain: Result<EmbedChain, String>,
+    /// Routers the operator allowance covers: excluded per call for routers the tenant
+    /// has no credential of its own for (embeddings charge the tenant's budget hold,
+    /// never the platform allowance).
+    operator_routers: Vec<String>,
 }
 
 impl EngineEmbedder {
@@ -305,12 +313,14 @@ impl EngineEmbedder {
         pool: sqlx::PgPool,
         keys: Arc<TenantKeyCache>,
         chain: Result<EmbedChain, String>,
+        operator_routers: Vec<String>,
     ) -> Self {
         Self {
             gw,
             pool,
             keys,
             chain,
+            operator_routers,
         }
     }
 }
@@ -325,8 +335,8 @@ impl Embedder for EngineEmbedder {
         if texts.is_empty() {
             return Ok(vec![]);
         }
-        // No chain passed the boot check ⇒ fail at once with its reason (a 503 on the routes, a
-        // `failed` status_reason on ingest) — never a silent empty retrieval.
+        // No chain passed the boot check \u21d2 fail at once with its reason (a 503 on the
+        // routes, a `failed` status_reason on ingest) \u2014 never a silent empty retrieval.
         let chain = self
             .chain
             .as_ref()
@@ -347,8 +357,8 @@ impl EngineEmbedder {
         caller: &EmbedCaller,
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>, RagError> {
-        // 1. Budget (fail-closed, like every metered call): the caller's node, and a hold sized
-        //    from the chain model's own input price over the worst-case token count.
+        // 1. Budget (fail-closed, like every metered call): the caller's node, and a hold
+        //    sized from the chain model's own input price over the worst-case token count.
         let node = crate::budgets::resolve_node(&self.pool, caller.tenant, caller.subject)
             .await
             .map_err(budget_error)?;
@@ -361,9 +371,11 @@ impl EngineEmbedder {
         )
         .await
         .map_err(budget_error)?;
+        let reservation_id = hold.id();
+        let held = hold.amount();
 
-        // 2. The embedding, on the chain (config-driven — no-hardcoded-ops), served on the
-        //    caller tenant's BYOK credentials where it has them.
+        // 2. The embedding, on the chain (config-driven \u2014 no-hardcoded-ops), served on
+        //    the caller tenant's BYOK credentials where it has them.
         let mut req = InferenceRequest {
             capability: Capability::TextEmbed,
             model: None,
@@ -390,17 +402,27 @@ impl EngineEmbedder {
             credential_policy: Default::default(),
         };
         crate::state::apply_tenant_credentials(&self.keys, caller.tenant, &mut req).await;
-        let start = std::time::Instant::now();
-        let resp = match self.gw.execute(&req).await {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = crate::budgets::release(&self.pool, caller.tenant, hold).await;
-                return Err(RagError::Embed(e.to_string()));
-            }
-        };
+        // Operator routers the tenant has no credential of its own for are excluded:
+        // the tenant budget hold above is what pays, never the platform allowance.
+        let exclude: Vec<String> = self
+            .operator_routers
+            .iter()
+            .filter(|r| !req.credentials.contains_key(*r))
+            .cloned()
+            .collect();
+        crate::keys::TenantRouterPolicy::exclude(&mut req, &exclude);
 
-        // 3. Commit what the engine charged (its one costing rule), and record the call on the
-        //    ledger attributed to the caller's node — an embedding IS inference.
+        let start = std::time::Instant::now();
+        let gw = self.gw.clone();
+        let resp = hold
+            .run(async move { gw.execute(&req).await }, move |r| {
+                crate::routes::chat::metered_cost(r, held)
+            })
+            .await
+            .map_err(|e| RagError::Embed(e.to_string()))?;
+
+        // 3. Record the call on the ledger attributed to the caller's node \u2014 an
+        //    embedding IS inference. (The hold committed its metered cost via `run`.)
         let cost = resp.actual_cost.as_ref().map(|c| c.total_cost);
         let charged = resp
             .attribution
@@ -408,9 +430,6 @@ impl EngineEmbedder {
             .map(|a| a.charged_usd_micros as f64 / 1_000_000.0)
             .or(cost)
             .unwrap_or(0.0);
-        if let Err(e) = crate::budgets::commit(&self.pool, caller.tenant, hold, charged).await {
-            tracing::warn!("rag embed: budget commit failed (spend not recorded on node): {e}");
-        }
         let call = InferenceCall {
             id: resp
                 .attribution
@@ -442,13 +461,13 @@ impl EngineEmbedder {
             },
             error_type: None,
             fallback_sequence: resp.attempts.len().min(u8::MAX as usize) as u8,
-            recorded_at: chrono::Utc::now(),
             run_id: None,
+            recorded_at: chrono::Utc::now(),
             credential_source: resp.attribution.as_ref().and_then(|a| a.credential_source),
             caller_id: Some(caller.subject),
             cost_basis: resp.attribution.as_ref().map(|a| a.cost_basis),
             charged_usd_micros: resp.attribution.as_ref().map(|a| a.charged_usd_micros),
-            reservations: vec![hold],
+            reservations: vec![reservation_id],
         };
         let store = PgGatewayStore {
             pool: self.pool.clone(),
@@ -461,7 +480,7 @@ impl EngineEmbedder {
         let rows = resp
             .embeddings
             .ok_or_else(|| RagError::Embed("engine returned no embeddings".into()))?;
-        // THE enforcement point — the crate reads model output shape at runtime + does no check.
+        // THE enforcement point \u2014 the crate reads model output shape at runtime + does no check.
         validate_dims(&rows)?;
         Ok(rows)
     }
@@ -546,7 +565,13 @@ mod tests {
             CircuitBreakerManager::new(CircuitBreakerConfig::default()),
         ));
         let reason = "embedding chain 'embedding-hosted' is not configured".to_string();
-        let e = EngineEmbedder::new(gw, unreachable_pool(), no_keys(), Err(reason.clone()));
+        let e = EngineEmbedder::new(
+            gw,
+            unreachable_pool(),
+            no_keys(),
+            Err(reason.clone()),
+            vec![],
+        );
         let err = e
             .embed(&caller(), &["q".to_string()])
             .await
@@ -774,6 +799,7 @@ mod tests {
             pool.clone(),
             no_keys(),
             Ok(chain),
+            vec![],
         );
         let texts: Vec<String> = (0..10).map(|i| "x".repeat(500 + i)).collect();
         let caller = EmbedCaller {
@@ -869,6 +895,7 @@ mod tests {
             pool.clone(),
             no_keys(),
             embed_test_chain(),
+            vec![],
         );
         let caller = EmbedCaller {
             tenant,
@@ -922,6 +949,7 @@ mod tests {
                 pool.clone(),
                 no_keys(),
                 embed_test_chain(),
+                vec![],
             );
             let caller = EmbedCaller {
                 tenant,
@@ -961,6 +989,7 @@ mod tests {
             pool.clone(),
             no_keys(),
             embed_test_chain(),
+            vec![],
         );
         let caller = EmbedCaller {
             tenant,
@@ -981,6 +1010,44 @@ mod tests {
             "spent {spent} over the hard cap {cap} (outcome {:?})",
             outcome.map(|r| r.len())
         );
+    }
+
+    /// Embeddings charge the caller's budget hold, never the platform allowance, so they
+    /// are never served on the operator's provider keys: an embedding chain that starts
+    /// on a router the operator allows walks on to a router that needs no key.
+    /// (Combined #68+allowance semantics: DB-backed like the other metered-embed tests.)
+    #[tokio::test]
+    #[ignore = "requires a seeded torii database (DATABASE_URL)"]
+    async fn embeddings_are_never_served_on_operator_keys() {
+        use crate::keys::tests::{calls, engine, CLOUD, LOCAL};
+        let pool = seeded_pool().await;
+        let (tenant, _node) = tenant_with_budget(&pool, Some(10.0)).await;
+        let (gw, policy, seen) =
+            engine(&[CLOUD, LOCAL], &crate::keys::OperatorKeyAllowance::All).await;
+        let e = EngineEmbedder::new(
+            Arc::new(gw),
+            pool.clone(),
+            no_keys(),
+            Ok(EmbedChain {
+                name: "embedding".into(),
+                model: "cloud-model".into(),
+                pricing: None,
+                batch: EmbedBatchLimits::default(),
+            }),
+            policy.operator_served(),
+        );
+        let caller = EmbedCaller {
+            tenant,
+            subject: Uuid::new_v4(),
+        };
+        let rows = e
+            .embed(&caller, &["hello".to_string()])
+            .await
+            .expect("served on the keyless router");
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(calls(&seen, CLOUD), 0, "no embedding on the operator's key");
+        assert_eq!(calls(&seen, LOCAL), 1);
     }
 
     #[tokio::test]

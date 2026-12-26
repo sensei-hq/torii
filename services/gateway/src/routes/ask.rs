@@ -38,8 +38,9 @@ use crate::{
     rag::retrieve::{RetrieveQuery, ScoredChunk},
     routes::{
         chat::{
-            auto_fallback_enabled, build_trace, inject_tenant_credentials, masking_enabled,
-            reserve_budget,
+            auto_fallback_enabled, build_trace, engine_error, execute_tenant_call,
+            inject_tenant_credentials, masking_enabled, metered_cost, reserve_budget,
+            unpriced_refusal,
         },
         rpc::authorize,
     },
@@ -278,22 +279,46 @@ pub async fn ask(
         project_id: None,
         credential_policy: Default::default(),
     };
-    inject_tenant_credentials(&state, Some(tenant), &mut ireq).await;
+    let creds = inject_tenant_credentials(&state, Some(tenant), &mut ireq).await;
 
     // 3. Budget reserve → generate → commit (fail-closed reserve; release on error).
     let (_t, node, hold) = match reserve_budget(&state, &claims, input_est, max_tokens).await {
         Ok(v) => v,
         Err((code, msg)) => return (code, msg).into_response(),
     };
+    // Budget-gate unless an operator key could serve (allowance hold bounds instead).
+    if state.router_policy.operator_routers(&ireq).is_empty() {
+        ireq.budget = Some(hold.amount());
+    }
+    // The call runs with its hold: committed or released even if the request goes away.
     let start = Instant::now();
-    let exec = state.gateway.execute(&ireq).await;
+    let estimate = crate::budgets::estimate(input_est, max_tokens);
+    let held = hold.amount();
+    let creds = std::sync::Arc::new(tokio::sync::Mutex::new(creds));
+    let exec = hold
+        .run(
+            {
+                let state = state.clone();
+                let claims = claims.clone();
+                let creds = std::sync::Arc::clone(&creds);
+                async move {
+                    let mut creds = creds.lock().await;
+                    execute_tenant_call(&state, &claims, tenant, &mut ireq, &mut creds, estimate)
+                        .await
+                }
+            },
+            move |r| metered_cost(r, held),
+        )
+        .await;
     let duration_ms = start.elapsed().as_millis() as u64;
     let resp = match exec {
         Ok(r) => r,
         Err(e) => {
-            let _ = crate::budgets::release(&state.pool, tenant, hold).await;
+            if let Some(refusal) = unpriced_refusal(&e) {
+                return refusal.into_response();
+            }
             tracing::error!("ask: gateway execute error: {e}");
-            return (StatusCode::BAD_GATEWAY, "upstream provider error").into_response();
+            return engine_error(&e, &*creds.lock().await).into_response();
         }
     };
 
@@ -306,18 +331,9 @@ pub async fn ask(
         }
     };
     let model = resp.model.clone();
-    let cost_usd = resp
-        .actual_cost
-        .as_ref()
-        .map(|c| c.total_cost)
-        .or_else(|| resp.estimated_cost.as_ref().map(|e| e.estimated))
-        .unwrap_or(0.0);
+    let cost_usd = metered_cost(&resp, held);
     let input_tokens = resp.usage.as_ref().map(|u| u.input_tokens);
     let output_tokens = resp.usage.as_ref().map(|u| u.output_tokens);
-
-    if let Err(e) = crate::budgets::commit(&state.pool, tenant, hold, cost_usd).await {
-        tracing::warn!("ask: budget commit failed (spend not recorded on node): {e}");
-    }
 
     // 4. Persist the RW5 Ask thread + citations (best-effort — never fails the answer).
     let store = PgGatewayStore {
@@ -435,10 +451,10 @@ pub async fn ask(
         recorded_at: Utc::now(),
         run_id: None,
         // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-        // source, caller attribution, cost basis and hold settlement are not carried yet.
+        // source, caller attribution and hold settlement are not carried yet; the cost basis is.
         credential_source: None,
         caller_id: None,
-        cost_basis: None,
+        cost_basis: resp.attribution.as_deref().map(|a| a.cost_basis),
         charged_usd_micros: None,
         reservations: Vec::new(),
     };

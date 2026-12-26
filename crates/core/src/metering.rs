@@ -109,6 +109,11 @@ impl GatewayStore for PgGatewayStore {
         let output_tokens = call.output_tokens.map(|v| v as i32);
         let duration_ms = call.duration_ms as i64;
         let fallback_sequence = call.fallback_sequence as i16;
+        // The engine's cost basis ($19), in its snake_case wire form (`metering.cost_basis`).
+        let cost_basis = match &call.cost_basis {
+            Some(b) => serde_json::to_value(b)?.as_str().map(str::to_owned),
+            None => None,
+        };
 
         // Budget attribution (§D LN-3c-2b): `subject_id` ($16) is the resolved cap-bearing unit →
         // `org_unit_id` directly. §D LN-4b dropped the vestigial session_id/project_id (→ conversation_id,
@@ -136,14 +141,15 @@ impl GatewayStore for PgGatewayStore {
                  endpoint_id, model_id, router_id,
                  input_tokens, output_tokens, cost_actual, duration_ms,
                  status, error_type, fallback_sequence, recorded_at,
-                 org_unit_id, execution_location, cost_estimated, run_id)
+                 org_unit_id, execution_location, cost_estimated, run_id, cost_basis)
             SELECT
                 $1, $2, $3, $4,
                 $5, $6, $7,
                 ep.id, ep.model_id, ep.router_id,
                 $8, $9, $10, $11,
                 $12::metering.call_status, $13, $14, $15,
-                $16, COALESCE(plane.location, 'cloud')::core.execution_location, $17, $18
+                $16, COALESCE(plane.location, 'cloud')::core.execution_location, $17, $18,
+                $19::metering.cost_basis
             FROM (SELECT 1) one
             LEFT JOIN LATERAL (
                 SELECT me.id, me.model_id, me.router_id
@@ -178,6 +184,7 @@ impl GatewayStore for PgGatewayStore {
         .bind(call.subject_id)
         .bind(call.cost_estimated)
         .bind(call.run_id)
+        .bind(cost_basis)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

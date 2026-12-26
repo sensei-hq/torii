@@ -75,6 +75,8 @@ pub struct JudgeRun {
     pub output_tokens: Option<u32>,
     pub success: bool,
     pub attempts: u8,
+    /// The engine's cost basis for the last judge call, for its ledger row.
+    pub cost_basis: Option<gateway::types::cost::CostBasis>,
 }
 
 /// Check the configured judge chain at boot: it must exist (an active chain with active
@@ -122,6 +124,7 @@ fn judge_request(chain: &str, question: &str, answer: &str) -> InferenceRequest 
             cacheable: false,
             thinking: None,
         },
+        // Budget-gated in execute_judge unless an operator key could serve.
         budget: None,
         auth: None,
         panel: None,
@@ -129,7 +132,7 @@ fn judge_request(chain: &str, question: &str, answer: &str) -> InferenceRequest 
         // Internal quality scorer on the configured judge chain — keep it resilient
         // regardless of the workspace's user-facing fallback policy.
         allow_fallback: true,
-        // Set per call by execute_judge from the tenant's BYOK vault.
+        // Filled with the tenant's own provider credentials in execute_judge.
         credentials: Default::default(),
         // SP-ROUTE-1: no per-request routing preferences — the judge chain's own
         // order is the policy. None ⇒ the engine's default strategy.
@@ -145,9 +148,11 @@ fn judge_request(chain: &str, question: &str, answer: &str) -> InferenceRequest 
 }
 
 /// Run the judge chain for one question/answer pair (single retry on an empty/unparseable
-/// score — small local models occasionally return an empty completion). Pure scoring: NO
-/// budget, NO persistence — the caller owns those. Returns `None` only if the answer was
-/// empty or the judge produced no response at all.
+/// score — small local models occasionally return an empty completion). The judge is a call
+/// made for `tenant`: served on the tenant's own credentials and held to the tenant's
+/// platform allowance (`crate::routes::chat::execute_within_allowance`) like any tenant
+/// call. NO budget reserve, NO persistence — the caller owns those. Returns `None` only
+/// if the answer was empty or the judge produced no response at all.
 pub async fn execute_judge(
     state: &SharedState,
     tenant: Uuid,
@@ -158,10 +163,20 @@ pub async fn execute_judge(
         return None;
     }
 
-    // Served on the tenant's BYOK credentials, like the call being judged: a hosted judge
-    // chain has no platform key to fall back on in production.
+    // The worst case of one judge call (~4 chars/token, as the chat reserve estimates
+    // it): what a call whose cost is unknown is charged.
+    let worst_case = crate::budgets::estimate(
+        (judge_prompt(question, answer).chars().count() / 4) as u32,
+        512,
+    );
     let mut ireq = judge_request(&state.judge_chain, question, answer);
-    crate::state::apply_tenant_credentials(&state.tenant_keys, tenant, &mut ireq).await;
+    if state.router_policy.operator_routers(&ireq).is_empty() {
+        ireq.budget = Some(worst_case);
+    }
+
+    let mut creds =
+        crate::routes::chat::inject_tenant_credentials(state, Some(tenant), &mut ireq).await;
+    let estimate = crate::budgets::estimate(200, 512);
 
     let start = std::time::Instant::now();
     let mut cost = 0.0;
@@ -169,14 +184,13 @@ pub async fn execute_judge(
     let mut score = None;
     let mut last = None;
     for _ in 0..2 {
-        match state.gateway.execute(&ireq).await {
+        match crate::routes::chat::execute_within_allowance(
+            state, tenant, &mut ireq, &mut creds, estimate,
+        )
+        .await
+        {
             Ok(r) => {
-                cost += r
-                    .actual_cost
-                    .as_ref()
-                    .map(|c| c.total_cost)
-                    .or_else(|| r.estimated_cost.as_ref().map(|e| e.estimated))
-                    .unwrap_or(0.0);
+                cost += crate::routes::chat::metered_cost(&r, worst_case);
                 raw = r.content.clone().unwrap_or_default();
                 score = parse_score(&raw);
                 last = Some(r);
@@ -207,6 +221,7 @@ pub async fn execute_judge(
         output_tokens: r.usage.as_ref().map(|u| u.output_tokens),
         success: r.success,
         attempts: r.attempts.len() as u8,
+        cost_basis: r.attribution.as_deref().map(|a| a.cost_basis),
     })
 }
 
@@ -235,15 +250,13 @@ pub async fn judge_response(
         Err(_) => return,
     };
 
-    // Judge inference (shared with the synchronous /v1/judge endpoint).
-    let run = match execute_judge(&state, tenant, &question, &answer).await {
-        Some(r) => r,
-        None => {
-            let _ = crate::budgets::release(&state.pool, tenant, hold).await;
-            return;
-        }
+    // Judge inference (shared with the synchronous /v1/judge endpoint), run with its hold:
+    // committed, or released if the judge produced nothing.
+    let (st, q, a) = (state.clone(), question.clone(), answer.clone());
+    let call = async move { execute_judge(&st, tenant, &q, &a).await.ok_or(()) };
+    let Ok(run) = hold.run(call, |r| r.cost).await else {
+        return;
     };
-    let _ = crate::budgets::commit(&state.pool, tenant, hold, run.cost).await;
 
     // Persist the judge's own inference_calls row (the judge IS inference).
     let judge_call = InferenceCall {
@@ -272,10 +285,10 @@ pub async fn judge_response(
         recorded_at: chrono::Utc::now(),
         run_id: None,
         // gateway v0.17.0: torii builds this ledger row itself, as before; credential
-        // source, caller attribution, cost basis and hold settlement are not carried yet.
+        // source, caller attribution and hold settlement are not carried yet; the cost basis is.
         credential_source: None,
         caller_id: None,
-        cost_basis: None,
+        cost_basis: run.cost_basis,
         charged_usd_micros: None,
         reservations: Vec::new(),
     };

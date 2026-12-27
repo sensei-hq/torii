@@ -50,6 +50,14 @@ export default async function globalSetup(): Promise<void> {
 		unlinkSync(SOCKET)
 	} catch {}
 
+	// Locally-built bundles inherit no quarantine flag on a dev machine, but a
+	// CI runner's first launch can stall on Gatekeeper assessment of the unsigned
+	// app (observed: socket timeout on macos-latest). Strip it before launch —
+	// a no-op where the flag is absent.
+	try {
+		execFileSync('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', APP_BUNDLE], { stdio: 'ignore' })
+	} catch {}
+
 	// Launch via macOS `open` so the app gets proper app-context, LSEnvironment,
 	// and WKWebView process isolation — spawning the binary directly can leave
 	// WKWebView in a degraded state that blocks JavaScript evaluation.
@@ -57,7 +65,7 @@ export default async function globalSetup(): Promise<void> {
 	spawnSync('/usr/bin/open', ['-n', '-a', APP_BUNDLE], { stdio: 'ignore' })
 
 	// Wait for the socket (plugin creates it as soon as the Rust init runs).
-	await waitForSocket(SOCKET, 60_000)
+	await waitForSocket(SOCKET, 180_000)
 	// Give WKWebView time to finish loading and its JS runtime to be ready.
 	// (The socket appears before WKWebView's JS is initialised.)
 	await sleep(5_000)

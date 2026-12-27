@@ -1,38 +1,32 @@
 # docs/CHECKPOINT.md — current state (overwrite per commit, <40 lines)
 
-Slice: 1.0.0 build — AG-16 full boot-refactor on PR #210 (CI running).
+Slice: 1.0.0 final gates — AG-16 + workers + desktop-e2e-in-CI merged.
 
-Done (branch feat/ag16-http-runs, 2026-12-26)
-- Slice 1: torii-core::scheduler_boot owns executor+scheduler assembly;
-  CLI boot::heavy delegates (env policy/registry validation stay). CLI
-  suite unchanged green; new core builder tests.
-- Slice 2 (#51): POST /v1/agents/run (caller-issued, charged: admit →
-  priced refusal → drive → settle), GET status, SSE journal-tail events,
-  cancel (settles), decide/signal/answer (engine authorized answers +
-  force-wake + tick), POST /rpc/registry/publish (chain.write).
-  Done-when DB test green: pause → stranger 403 (nothing journaled) →
-  issuer completes → SSE carries GateDecided+RunCompleted.
-- Slice 3 (#48): dual-binary Docker image (TORII_PROCESS=worker),
-  fly.worker.toml per-tenant always-on, gateway min_machines_running=1,
-  docs/ops/workers.md. Proven: local worker tick completes a decided run;
-  docker image entrypoint selects worker mode.
-- DECISIONS §12(a) + X2 spec implementation notes amended.
+Done (2026-12-26/27)
+- #210 merged: torii-core scheduler_boot extraction; HTTP run API
+  (submit-as-caller/events SSE/cancel/HITL/publish, #51); always-on
+  per-tenant workers + dual-binary image (#48). #51/#48 closed.
+- #211 merged: desktop-e2e CI job green on macos-latest (13/13 Tauri
+  specs) and added to develop required checks. #72-rest done.
+- #212 draft: release/1.0.0 — make bump v=major to 1.0.0 (VERSION + apps;
+  crates/* stay 0.1.0 per #193 documented exclusion) + CHANGELOG.md.
+  Local tag v1.0.0 exists on the bump commit, NOT pushed.
 
-Remaining
-- Merge #210 (close #51 #48). e2e-in-CI job (#72-rest). #71 prod rehearsal
-  (human). #67 email (human). #193 BUMP_CARGO ruling (human). Tag 1.0.0;
-  signed desktop #73 → 1.0.1.
+Remaining (human-gated, in order)
+- #193 ruling confirm (Makefile note on #212) → un-draft #212, merge,
+  push tag v1.0.0. Branch is behind develop (#211) — merge develop in.
+- #71 prod rehearsal: prod-shaped dump + dbd reconcile; destructive-reset
+  acceptability is the open question.
+- #67 prod email provider/DNS for real magic links.
+- Signed desktop #73 → 1.0.1 (org Apple secrets exist; sensei signing
+  workflows are the reference).
 
 Next command
-- `gh pr checks 210 --watch` → merge on green, close #51/#48.
-
-Open questions
-- #71 destructive prod reset acceptable? #67 provider/DNS (human).
-  #193 crates 0.1.0 exclusion ruling before tagging.
+- Human: rule #193 → `gh pr undraft 212` after updating branch.
 
 Known-broken
-- shutdown::tests flake under parallel load (passes standalone; same
-  family as rust-tests-db heavy_boots flake).
+- shutdown::tests flake under parallel load (passes standalone).
 - Local :55322 reconcile-to-zero blocked by manual-DDL drift (fresh DBs clean).
-- Builds ~15Gi free (tight); never plain `cargo clean` (target symlink).
-  Local dev needs `make dev-patch` for sibling resolution (currently OFF).
+- Builds volume tight (~15Gi); make bump's reclaim deletes the target
+  symlink — restore with link-build-dir (happened once, fixed).
+- Local dev needs `make dev-patch` for sibling resolution (currently OFF).
